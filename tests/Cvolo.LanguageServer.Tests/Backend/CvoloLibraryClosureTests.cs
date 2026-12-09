@@ -121,6 +121,22 @@ public class CvoloLibraryClosureTests : IDisposable
     }
 
     [Fact]
+    public void CompetingStagedSnapshots_OnlyCommittedCandidateIsCurrent()
+    {
+        var session = (CvoloProjectSession)_backend.OpenProject(MainUri)!;
+        var handle = _backend.Resolve(session, MainUri);
+
+        var (first, firstGeneration) = _backend.StageDocumentUpdate(session, handle, "int Main() { return 1; }");
+        var (second, secondGeneration) = _backend.StageDocumentUpdate(session, handle, "int Main() { return 2; }");
+
+        Assert.Equal(firstGeneration, secondGeneration);
+        Assert.True(_backend.CommitDocumentUpdate(session, handle, first, firstGeneration));
+        Assert.False(_backend.CommitDocumentUpdate(session, handle, second, secondGeneration));
+        Assert.True(_backend.IsCurrentSnapshot(session, first));
+        Assert.False(_backend.IsCurrentSnapshot(session, second));
+    }
+
+    [Fact]
     public void DidChangeRemovingUsing_AdvancesClosureCoherently()
     {
         var project = _backend.OpenProject(MainUri)!;

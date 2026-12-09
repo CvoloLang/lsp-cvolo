@@ -118,33 +118,42 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
             }
 
             var effectiveText = text ?? string.Empty;
-            BackendSnapshot snapshot = backend.UpdateDocument(project, handle, effectiveText);
-
-            // Publish the opened document in a second short transaction.
-            var publishWatch = Stopwatch.StartNew();
-            lock (_publicationGate)
+            // Prepare outside the publication gate. A concurrent closed-file refresh may
+            // advance the project before commit; retry against the new generation.
+            while (true)
             {
-                if (_documents.ContainsKey(uri))
+                var (snapshot, proposedGeneration) = backend.StageDocumentUpdate(project, handle, effectiveText);
+                var publishWatch = Stopwatch.StartNew();
+                lock (_publicationGate)
                 {
-                    _logger.Write(CoreLogLevel.Warning, $"Duplicate didOpen ignored for '{uri}'.");
-                    _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
-                    return null;
-                }
+                    if (_documents.ContainsKey(uri))
+                    {
+                        _logger.Write(CoreLogLevel.Warning, $"Duplicate didOpen ignored for '{uri}'.");
+                        _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
+                        return null;
+                    }
 
-                var state = new DocumentState(
-                    uri,
-                    DocumentSessionId.Next(),
-                    new DocumentVersion(version),
-                    languageId,
-                    effectiveText,
-                    handle,
-                    snapshot);
-                _documents[uri] = new DocumentEntry(state, project, handle);
-                _logger.Write(CoreLogLevel.Info, $"Opened '{uri}' v{version} ({languageId}).");
-                _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
-                LogTiming("DocumentStore.Open", stopwatch, $"uri='{uri}', version={version}, textLength={effectiveText.Length}", 100);
-                _metrics?.RecordDidOpen();
-                return state;
+                    if (!backend.CommitDocumentUpdate(project, handle, snapshot, proposedGeneration))
+                    {
+                        _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
+                        continue;
+                    }
+
+                    var state = new DocumentState(
+                        uri,
+                        DocumentSessionId.Next(),
+                        new DocumentVersion(version),
+                        languageId,
+                        effectiveText,
+                        handle,
+                        snapshot);
+                    _documents[uri] = new DocumentEntry(state, project, handle);
+                    _logger.Write(CoreLogLevel.Info, $"Opened '{uri}' v{version} ({languageId}).");
+                    _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
+                    LogTiming("DocumentStore.Open", stopwatch, $"uri='{uri}', version={version}, textLength={effectiveText.Length}", 100);
+                    _metrics?.RecordDidOpen();
+                    return state;
+                }
             }
         }
     }
@@ -195,38 +204,43 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
                 return null;
             }
 
-            // The backend advance (WithDocument / dependency closure discovery) runs
-            // outside the publication lock so it can never stall input publication,
-            // diagnostic commits or other documents.
-            BackendSnapshot snapshot = backend.UpdateDocument(project, handle, newText);
-
-            // Publish text, version and snapshot together in a second short
-            // transaction. If the revision moved (for example a concurrent
-            // baseline sync for the same document), the advance is abandoned
-            // rather than published over newer state.
-            var publishWatch = Stopwatch.StartNew();
-            lock (_publicationGate)
+            // Stage the compiler work outside the publication gate, then commit the
+            // project snapshot and editor version in one publication transaction.
+            while (true)
             {
-                if (!_documents.TryGetValue(uri, out DocumentEntry? latest) || latest.State.Version != currentState.Version)
+                var (snapshot, proposedGeneration) = backend.StageDocumentUpdate(project, handle, newText);
+                var publishWatch = Stopwatch.StartNew();
+                lock (_publicationGate)
                 {
-                    _logger.Write(CoreLogLevel.Debug, $"Discarded didChange v{version} for '{uri}': revision advanced during advance.");
-                    _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
-                    return null;
-                }
+                    if (!_documents.TryGetValue(uri, out DocumentEntry? latest) || latest.State.SessionId != currentState.SessionId || latest.State.Version != currentState.Version)
+                    {
+                        _logger.Write(CoreLogLevel.Debug, $"Discarded didChange v{version} for '{uri}': revision advanced during advance.");
+                        _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
+                        return null;
+                    }
 
-                DocumentState next = currentState with
-                {
-                    Version = new DocumentVersion(version),
-                    Text = newText,
-                    BackendSnapshot = snapshot,
-                };
-                _documents[uri] = latest with { State = next };
-                _logger.Write(CoreLogLevel.Debug, $"Changed '{uri}' v{version}: {changes.Count} change(s).");
-                _metrics?.RecordDidChange();
-                _metrics?.RecordSnapshotAdvance();
-                _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
-                LogTiming("DocumentStore.ApplyChanges", stopwatch, $"uri='{uri}', version={version}, changes={changes.Count}, textLength={newText.Length}", 50);
-                return next;
+                    if (!backend.CommitDocumentUpdate(project, handle, snapshot, proposedGeneration))
+                    {
+                        // The document is still current but another project generation won.
+                        // Recompute the candidate without dropping this editor notification.
+                        _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
+                        continue;
+                    }
+
+                    DocumentState next = currentState with
+                    {
+                        Version = new DocumentVersion(version),
+                        Text = newText,
+                        BackendSnapshot = snapshot,
+                    };
+                    _documents[uri] = latest with { State = next };
+                    _logger.Write(CoreLogLevel.Debug, $"Changed '{uri}' v{version}: {changes.Count} change(s).");
+                    _metrics?.RecordDidChange();
+                    _metrics?.RecordSnapshotAdvance();
+                    _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
+                    LogTiming("DocumentStore.ApplyChanges", stopwatch, $"uri='{uri}', version={version}, changes={changes.Count}, textLength={newText.Length}", 50);
+                    return next;
+                }
             }
         }
     }
@@ -462,8 +476,11 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
     /// </summary>
     public bool IsCurrent(SemanticRequestContext context)
     {
-        return IsCurrent(context.Uri, context.SessionId, context.Version, context.Project)
-            && backend.IsCurrentSnapshot(context.Project, context.CurrentProjectSnapshot);
+        lock (_publicationGate)
+        {
+            return IsCurrent(context.Uri, context.SessionId, context.Version, context.Project)
+                && backend.IsCurrentSnapshot(context.Project, context.CurrentProjectSnapshot);
+        }
     }
 
     /// <summary>

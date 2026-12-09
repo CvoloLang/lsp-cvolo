@@ -232,7 +232,7 @@ internal sealed partial class CvoloLanguageBackend(
         }
     }
 
-    public void CommitDocumentUpdate(BackendProject project, BackendDocumentHandle handle, BackendSnapshot snapshot, long generationCommitted)
+    public bool CommitDocumentUpdate(BackendProject project, BackendDocumentHandle handle, BackendSnapshot snapshot, long generationCommitted)
     {
         var stopwatch = Stopwatch.StartNew();
         var session = (CvoloProjectSession)project;
@@ -245,13 +245,15 @@ internal sealed partial class CvoloLanguageBackend(
             {
                 // A staged update is valid only for the generation it was computed from.
                 LogTiming("CommitDocumentUpdate(stale)", stopwatch, $"project='{session.Project.ProjectPath}', documentId={document.DocumentId}, committed={generationCommitted}, current={session.Generation}", 50);
-                return;
+                return false;
             }
+
             if (toolingSnapshot.AdvancedProject is { } advancedProject)
                 session.SetProject(advancedProject);
 
             session.CommitStaged(toolingSnapshot.Snapshot, generationCommitted);
             LogTiming("CommitDocumentUpdate", stopwatch, $"project='{session.Project.ProjectPath}', documentId={document.DocumentId}, generation={generationCommitted}", 50);
+            return true;
         }
     }
 
@@ -433,7 +435,7 @@ internal sealed partial class CvoloLanguageBackend(
         var toolingSnapshot = (ToolingBackendSnapshot)snapshot;
         lock (session.Gate)
         {
-            return session.Generation == toolingSnapshot.Generation;
+            return session.Generation == toolingSnapshot.Generation && ReferenceEquals(session.Current, toolingSnapshot.Snapshot);
         }
     }
 

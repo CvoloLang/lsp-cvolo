@@ -62,11 +62,13 @@ internal interface ILanguageBackend
         => (UpdateDocument(project, handle, text), 0);
 
     /// <summary>
-    /// Commits a previously staged snapshot update. Implementations must verify
-    /// the committed generation matches and update session state atomically.
+    /// Attempts to commit a previously staged snapshot update atomically.
+    /// Returns false if the base generation changed; callers must restage the edit.
+    /// The default implementation supports backends that apply updates during staging.
     /// </summary>
-    void CommitDocumentUpdate(BackendProject project, BackendDocumentHandle handle, BackendSnapshot snapshot, long generationCommitted)
+    bool CommitDocumentUpdate(BackendProject project, BackendDocumentHandle handle, BackendSnapshot snapshot, long generationCommitted)
     {
+        return true;
     }
     /// <summary>
     /// Removes <paramref name="document"/>'s overlay, restoring the project

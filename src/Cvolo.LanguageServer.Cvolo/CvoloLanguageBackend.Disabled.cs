@@ -37,8 +37,9 @@ internal sealed class CvoloLanguageBackend(IReadOnlyList<string> workspaceFolder
         throw new InvalidOperationException("Cvolo compiler tooling is unavailable.");
     }
 
-    public void CommitDocumentUpdate(BackendProject project, BackendDocumentHandle handle, BackendSnapshot snapshot, long generationCommitted)
+    public bool CommitDocumentUpdate(BackendProject project, BackendDocumentHandle handle, BackendSnapshot snapshot, long generationCommitted)
     {
+        return false;
     }
 
     public BackendSnapshot RestoreBaseline(BackendProject project, BackendDocumentHandle handle)

@@ -256,6 +256,66 @@ public class DocumentStoreTests
     }
 
     [Fact]
+    public async Task ApplyChanges_StagedSnapshotIsNotVisibleBeforePublication()
+    {
+        var (store, _, backend) = NewStore();
+        store.Open(A, "cvolo", 1, "v1");
+        var staged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim(false);
+
+        backend.AfterStage = () =>
+        {
+            staged.TrySetResult();
+            release.Wait(TimeSpan.FromSeconds(10));
+        };
+
+        Task<DocumentState?> change = Task.Run(() => store.ApplyChanges(A, 2, [new DocumentChange(null, "v2")]));
+        try
+        {
+            await staged.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(store.TryCapture(A, out var before));
+            Assert.Equal("v1", before.Document.Text);
+            Assert.Equal("v1", Assert.IsType<FakeSnapshot>(before.CurrentProjectSnapshot).Text);
+            Assert.True(store.IsCurrent(before));
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        Assert.NotNull(await change.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(store.TryCapture(A, out var after));
+        Assert.Equal(2, after.Version.Value);
+        Assert.Equal("v2", after.Document.Text);
+        Assert.Equal("v2", Assert.IsType<FakeSnapshot>(after.CurrentProjectSnapshot).Text);
+    }
+
+    [Fact]
+    public void ApplyChanges_ProjectGenerationConflict_RestagesWithoutLosingEdit()
+    {
+        var (store, _, backend) = NewStore();
+        store.Open(A, "cvolo", 1, "v1");
+        Assert.True(store.TryCapture(A, out var before));
+        int stages = 0;
+
+        backend.AfterStage = () =>
+        {
+            if (++stages == 1)
+                backend.UpdateDocument(before.Project, before.Document.BackendDocument, "v1");
+        };
+
+        var changed = store.ApplyChanges(A, 2, [new DocumentChange(null, "v2")]);
+
+        Assert.NotNull(changed);
+        Assert.Equal(2, stages);
+        Assert.Equal(2, changed.Version.Value);
+        Assert.Equal("v2", changed.Text);
+        Assert.True(store.TryCapture(A, out var after));
+        Assert.Equal("v2", Assert.IsType<FakeSnapshot>(after.CurrentProjectSnapshot).Text);
+        Assert.Same(changed.BackendSnapshot, after.CurrentProjectSnapshot);
+    }
+
+    [Fact]
     public void TryCapture_ForUnopenedDocument_ReturnsFalse()
     {
         var (store, _, _) = NewStore();
@@ -361,6 +421,8 @@ public class DocumentStoreTests
 
         public int RestoreCalls { get; private set; }
 
+        public Action? AfterStage { get; set; }
+
         public BackendProject? OpenProject(DocumentUri document)
         {
             lock (_gate)
@@ -396,6 +458,36 @@ public class DocumentStoreTests
                 var snapshot = new FakeSnapshot(text, ++fake.Generation);
                 fake.CurrentSnapshot = snapshot;
                 return snapshot;
+            }
+        }
+
+        public (BackendSnapshot snapshot, long proposedGeneration) StageDocumentUpdate(BackendProject project, BackendDocumentHandle handle, string text)
+        {
+            FakeSnapshot snapshot;
+            lock (_gate)
+            {
+                var fake = (FakeProject)project;
+                snapshot = new FakeSnapshot(text, fake.Generation + 1);
+            }
+
+            AfterStage?.Invoke();
+            return (snapshot, snapshot.Generation);
+        }
+
+        public bool CommitDocumentUpdate(BackendProject project, BackendDocumentHandle handle, BackendSnapshot snapshot, long generationCommitted)
+        {
+            lock (_gate)
+            {
+                var fake = (FakeProject)project;
+                var candidate = (FakeSnapshot)snapshot;
+                if (candidate.Generation != generationCommitted || fake.Generation + 1 != generationCommitted)
+                    return false;
+
+                fake.Baseline ??= candidate.Text;
+                fake.Current = candidate.Text;
+                fake.Generation = generationCommitted;
+                fake.CurrentSnapshot = candidate;
+                return true;
             }
         }
 
