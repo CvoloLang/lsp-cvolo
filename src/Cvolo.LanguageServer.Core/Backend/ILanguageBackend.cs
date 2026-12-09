@@ -130,6 +130,24 @@ internal interface ILanguageBackend
         => baseline;
 
     /// <summary>
+    /// Matches a changed package lock to a project eligible for dependency recovery.
+    /// Must not read files or mutate the project.
+    /// </summary>
+    bool CanRecoverPackageLock(BackendProject project, DocumentUri lockFile)
+    {
+        return false;
+    }
+
+    /// <summary>
+    /// Stages a dependency refresh with the same generation and editor membership
+    /// contract as closed-document synchronization.
+    /// </summary>
+    BackendSnapshot StagePackageLockRecovery(BackendProject project, BackendSnapshot baseline, IReadOnlyList<BackendDocumentHandle> openDocuments)
+    {
+        return StageClosedDocumentSynchronization(project, baseline, openDocuments);
+    }
+
+    /// <summary>
     /// Publishes a prepared refresh only if its base snapshot is still current.
     /// The caller also validates the captured editor membership before invoking this method.
     /// </summary>

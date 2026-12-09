@@ -565,6 +565,32 @@ public class DocumentStoreTests
         Assert.False(store.IsCurrent(initial));
     }
 
+    [Fact]
+    public void RecoverPackageLock_RefreshesOnlyMatchingOpenProjectWithoutChangingOverlay()
+    {
+        var (store, _, backend) = NewStore();
+        var first = DocumentUri.Create(Path.Combine(Path.GetTempPath(), "cvolo-lock-a", "Main.cvl"));
+        var second = DocumentUri.Create(Path.Combine(Path.GetTempPath(), "cvolo-lock-b", "Main.cvl"));
+        var lockFile = DocumentUri.Create(Path.Combine(Path.GetDirectoryName(first.LocalPath)!, "cvolo.lock.json"));
+        Assert.NotNull(store.Open(first, "cvolo", 1, "disk"));
+        Assert.NotNull(store.Open(second, "cvolo", 1, "other"));
+        Assert.NotNull(store.ApplyChanges(first, 2, [new DocumentChange(null, "unsaved")]));
+        Assert.True(store.TryCapture(first, out var before));
+        Assert.True(store.TryCapture(second, out var other));
+        backend.RecoverableProject = before.Project;
+        backend.RecoverableLock = lockFile;
+
+        Assert.Empty(store.RecoverPackageLock(DocumentUri.Create(Path.Combine(Path.GetTempPath(), "cvolo.lock.json"))));
+        Assert.Same(before.Project, Assert.Single(store.RecoverPackageLock(lockFile)));
+        Assert.True(store.TryCapture(first, out var after));
+        Assert.Equal("unsaved", after.Document.Text);
+        Assert.Equal(2, after.Document.Version.Value);
+        Assert.Equal(before.Document.SessionId, after.Document.SessionId);
+        Assert.False(store.IsCurrent(before));
+        Assert.True(store.IsCurrent(other));
+        Assert.Equal("unsaved", Assert.IsType<FakeSnapshot>(after.CurrentProjectSnapshot).Text);
+    }
+
     private sealed class FakeBackend : ILanguageBackend
     {
         private readonly object _gate = new();
@@ -579,6 +605,46 @@ public class DocumentStoreTests
         public Action? AfterStage { get; set; }
 
         public Action? AfterClosedStage { get; set; }
+
+        public BackendProject? RecoverableProject { get; set; }
+
+        public DocumentUri RecoverableLock { get; set; }
+
+        public bool CanRecoverPackageLock(BackendProject project, DocumentUri lockFile)
+        {
+            return ReferenceEquals(project, RecoverableProject) && lockFile == RecoverableLock;
+        }
+
+        public BackendSnapshot StagePackageLockRecovery(BackendProject project, BackendSnapshot baseline, IReadOnlyList<BackendDocumentHandle> openDocuments)
+        {
+            var current = (FakeSnapshot)baseline;
+            return new FakeSnapshot(current.Text, current.Generation + 1);
+        }
+
+        public bool CommitClosedDocumentSynchronization(BackendProject project, BackendSnapshot baseline, BackendSnapshot candidate, IReadOnlyList<BackendDocumentHandle> openDocuments, out BackendSnapshot snapshot)
+        {
+            lock (_gate)
+            {
+                snapshot = baseline;
+                if (!IsCurrentSnapshot(project, baseline))
+                    return false;
+
+                var fake = (FakeProject)project;
+                if (ReferenceEquals(project, RecoverableProject) && candidate is FakeSnapshot staged && staged.Generation == fake.Generation + 1)
+                {
+                    fake.Generation = staged.Generation;
+                    fake.CurrentSnapshot = staged;
+                    fake.Current = staged.Text;
+                    snapshot = staged;
+                }
+                else
+                {
+                    snapshot = CaptureCurrentSnapshot(project);
+                }
+
+                return true;
+            }
+        }
 
         public BackendSnapshot StageClosedDocumentSynchronization(BackendProject project, BackendSnapshot baseline, IReadOnlyList<BackendDocumentHandle> openDocuments)
         {

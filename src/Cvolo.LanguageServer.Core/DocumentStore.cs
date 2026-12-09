@@ -449,7 +449,7 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
     /// Captures the exact open entries and project state under the publication gate.
     /// File reads and compiler refresh happen after releasing that gate.
     /// </summary>
-    private ClosedDocumentRefresh? PrepareClosedDocumentRefresh(BackendProject project)
+    private ClosedDocumentRefresh? PrepareClosedDocumentRefresh(BackendProject project, bool recoverPackageLock = false)
     {
         var stopwatch = Stopwatch.StartNew();
         Dictionary<DocumentUri, DocumentEntry> entries;
@@ -465,7 +465,9 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
         }
 
         var handles = entries.Values.Select(entry => entry.Handle).ToArray();
-        BackendSnapshot candidate = backend.StageClosedDocumentSynchronization(project, baseline, handles);
+        BackendSnapshot candidate = recoverPackageLock
+            ? backend.StagePackageLockRecovery(project, baseline, handles)
+            : backend.StageClosedDocumentSynchronization(project, baseline, handles);
         LogTiming("DocumentStore.PrepareClosedDocumentRefresh", stopwatch, $"openHandles={handles.Length}", 100);
         return new ClosedDocumentRefresh(entries, handles, baseline, candidate);
     }
@@ -493,6 +495,47 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
             return false;
 
         return backend.CommitClosedDocumentSynchronization(project, refresh.Baseline, refresh.Candidate, refresh.Handles, out snapshot);
+    }
+
+    /// <summary>
+    /// Rechecks the changed lock only for matching open partial projects. Use
+    /// the existing two-phase publication path so an editor overlay cannot be
+    /// replaced by a candidate computed against an older generation.
+    /// </summary>
+    public IReadOnlyList<BackendProject> RecoverPackageLock(DocumentUri lockFile)
+    {
+        BackendProject[] projects;
+        using (new PublicationGateScope(_publicationGate, _metrics))
+        {
+            projects = _documents.Values.Select(entry => entry.Project).Distinct().ToArray();
+        }
+
+        var recovered = new List<BackendProject>();
+        foreach (BackendProject project in projects)
+        {
+            for (int attempt = 0; attempt < ClosedRefreshAttempts; attempt++)
+            {
+                if (!backend.CanRecoverPackageLock(project, lockFile))
+                    break;
+
+                var refresh = PrepareClosedDocumentRefresh(project, recoverPackageLock: true);
+                if (refresh is null)
+                    break;
+
+                using (new PublicationGateScope(_publicationGate, _metrics))
+                {
+                    if (!TryCommitClosedDocumentRefresh(project, refresh, out _))
+                        continue;
+
+                    if (!backend.IsCurrentSnapshot(project, refresh.Baseline))
+                        recovered.Add(project);
+
+                    break;
+                }
+            }
+        }
+
+        return recovered;
     }
 
     /// <summary>Returns the backend project hosting an open document.</summary>

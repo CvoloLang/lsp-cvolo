@@ -408,7 +408,35 @@ internal sealed partial class CvoloLanguageBackend(
         }
     }
 
+    public bool CanRecoverPackageLock(BackendProject project, DocumentUri lockFile)
+    {
+#if CVOLO_PARTIAL_PACKAGE_ANALYSIS
+        var session = (CvoloProjectSession)project;
+        if (session.IsPackageSource || !session.Current.IsPartial)
+            return false;
+
+        string root = session.Project.ProjectPath;
+        return DocumentUriPathComparer.Instance.Equals(lockFile, DocumentUri.Create(Path.Combine(root, "cvolo.lock.json")));
+#else
+        return false;
+#endif
+    }
+
+    public BackendSnapshot StagePackageLockRecovery(BackendProject project, BackendSnapshot baseline, IReadOnlyList<BackendDocumentHandle> openDocuments)
+    {
+        return StageProjectRefresh(project, baseline, openDocuments, recoverPackageLock: true);
+    }
+
     public BackendSnapshot StageClosedDocumentSynchronization(BackendProject project, BackendSnapshot baseline, IReadOnlyList<BackendDocumentHandle> openDocuments)
+    {
+        return StageProjectRefresh(project, baseline, openDocuments, recoverPackageLock: false);
+    }
+
+    /// <summary>
+    /// Rebuilds the universe only for changed closed sources or an explicit
+    /// dependency recovery event. Advance does not perform network restore.
+    /// </summary>
+    private BackendSnapshot StageProjectRefresh(BackendProject project, BackendSnapshot baseline, IReadOnlyList<BackendDocumentHandle> openDocuments, bool recoverPackageLock)
     {
         var session = (CvoloProjectSession)project;
         var openIds = openDocuments
@@ -456,7 +484,7 @@ internal sealed partial class CvoloLanguageBackend(
                     changes.Add(documentId, source);
             }
 
-            if (changes.Count == 0)
+            if (changes.Count == 0 && !recoverPackageLock)
                 return new ToolingBackendSnapshot(current, session.Generation, closedBaselines: diskBaselines);
 
             // A closed-file edit can change the resolved SDK closure just like an editor edit.
@@ -484,6 +512,11 @@ internal sealed partial class CvoloLanguageBackend(
                     _logger.Write(CoreLogLevel.Warning, $"Closed-document closure refresh failed for '{session.Project.ProjectPath}': {ex.Message}");
                 }
             }
+
+            // A transient invalid lock must not replace the existing partial
+            // snapshot with a misleading complete one. A later event can retry.
+            if (changes.Count == 0)
+                return new ToolingBackendSnapshot(current, session.Generation, closedBaselines: diskBaselines);
 
             ProjectSnapshot next = current;
             foreach (var (documentId, source) in changes)

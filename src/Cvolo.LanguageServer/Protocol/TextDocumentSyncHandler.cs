@@ -86,6 +86,45 @@ internal sealed class TextDocumentSyncHandler(
     public void DidClose(DidCloseTextDocumentParams? parameters)
         => DispatchInput(IngressScope.Current, () => ApplyDidClose(parameters));
 
+    [JsonRpcMethod("workspace/didChangeWatchedFiles", UseSingleObjectParameterDeserialization = true)]
+    public void DidChangeWatchedFiles(DidChangeWatchedFilesParams? parameters)
+    {
+        DispatchInput(IngressScope.Current, () => ApplyWatchedFiles(parameters));
+    }
+
+    /// <summary>
+    /// Re-resolves only already-open partial projects whose own lock changed.
+    /// A successful publication refreshes diagnostics and semantic editor views.
+    /// </summary>
+    private InputDisposition ApplyWatchedFiles(DidChangeWatchedFilesParams? parameters)
+    {
+        if (parameters?.Changes is null)
+            return InputDisposition.Rejected;
+
+        var recovered = new HashSet<BackendProject>();
+        foreach (var change in parameters.Changes)
+        {
+            if (!TryCreateDocumentUri(change.Uri, out DocumentUri uri)
+                || !string.Equals(Path.GetFileName(uri.LocalPath), "cvolo.lock.json", StringComparison.Ordinal))
+                continue;
+
+            foreach (BackendProject project in Store.RecoverPackageLock(uri))
+            {
+                recovered.Add(project);
+            }
+        }
+
+        foreach (BackendProject project in recovered)
+        {
+            Scheduler.Schedule(project);
+        }
+
+        if (recovered.Count > 0)
+            onProjectChanged?.Invoke();
+
+        return InputDisposition.Applied;
+    }
+
     /// <summary>
     /// Applies an input through the ordered writer when an ingress queue is present;
     /// otherwise (direct/unit invocation) applies it immediately. The apply function
