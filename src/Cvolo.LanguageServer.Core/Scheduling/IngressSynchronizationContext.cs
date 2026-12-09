@@ -25,6 +25,8 @@ public sealed class IngressSynchronizationContext(IngressPipeline pipeline) : Sy
         // Assigned on the single receive loop, so it is the true frame order.
         IngressSequence sequence = _pipeline.Sequencer.Next();
 
+        _pipeline.Inputs.RegisterDispatch(sequence);
+
         // Preserve the ambient sequence for callbacks posted from within an
         // already-stamped dispatch (for example a nested Post from a handler).
         IngressSequence parent = IngressScope.Current;
@@ -39,6 +41,7 @@ public sealed class IngressSynchronizationContext(IngressPipeline pipeline) : Sy
             finally
             {
                 IngressScope.Set(parent);
+                _pipeline.Inputs.CompleteDispatch(sequence);
             }
         });
     }
@@ -47,6 +50,7 @@ public sealed class IngressSynchronizationContext(IngressPipeline pipeline) : Sy
     {
         ArgumentNullException.ThrowIfNull(d);
         IngressSequence sequence = _pipeline.Sequencer.Next();
+        _pipeline.Inputs.RegisterDispatch(sequence);
         IngressSequence parent = IngressScope.Current;
         IngressScope.Set(sequence);
         try
@@ -56,6 +60,7 @@ public sealed class IngressSynchronizationContext(IngressPipeline pipeline) : Sy
         finally
         {
             IngressScope.Set(parent);
+            _pipeline.Inputs.CompleteDispatch(sequence);
         }
     }
 }

@@ -49,6 +49,7 @@ public sealed class OrderedInputQueue : IInputBarrier
 {
     private readonly object _gate = new();
     private readonly SortedDictionary<long, Entry> _entries = new();
+    private readonly SortedSet<long> _pendingDispatches = new();
     private readonly List<Waiter> _waiters = new();
     private bool _applying;
     private bool _completed;
@@ -100,6 +101,36 @@ public sealed class OrderedInputQueue : IInputBarrier
     }
 
     /// <summary>
+    /// Registers a frame before dispatch. Until its handler attaches an input or returns,
+    /// the queue cannot know whether this frame changes session state.
+    /// </summary>
+    internal void RegisterDispatch(IngressSequence sequence)
+    {
+        lock (_gate)
+        {
+            if (!_completed && !sequence.IsNone)
+                _pendingDispatches.Add(sequence.Value);
+        }
+    }
+
+    /// <summary>
+    /// Releases a frame that did not attach an input. Deferred inputs may now run.
+    /// An attached input remains registered until its application settles.
+    /// </summary>
+    internal void CompleteDispatch(IngressSequence sequence)
+    {
+        lock (_gate)
+        {
+            if (!_pendingDispatches.Remove(sequence.Value))
+                return;
+
+            ReleaseSatisfiedWaiters();
+        }
+
+        ApplyAttachedHead();
+    }
+
+    /// <summary>
     /// Registers an admitted input frame at the frame-admission boundary, before
     /// its handler body runs, so a later request's barrier can observe it even if
     /// its handler has not executed yet.
@@ -138,6 +169,7 @@ public sealed class OrderedInputQueue : IInputBarrier
                 return;
             }
 
+            _pendingDispatches.Remove(sequence.Value);
             if (!_entries.TryGetValue(sequence.Value, out Entry? entry))
             {
                 entry = new Entry();
@@ -304,7 +336,7 @@ public sealed class OrderedInputQueue : IInputBarrier
                 }
 
                 KeyValuePair<long, Entry> head = _entries.First();
-                if (!head.Value.Attached)
+                if (!head.Value.Attached || HasEarlierPendingDispatch(head.Key))
                 {
                     _applying = false;
                     return;
@@ -340,8 +372,16 @@ public sealed class OrderedInputQueue : IInputBarrier
         }
     }
 
+    private bool HasEarlierPendingDispatch(long sequence)
+    {
+        return _pendingDispatches.Count > 0 && _pendingDispatches.Min < sequence;
+    }
+
     private bool IsSatisfied(long exclusiveTarget)
     {
+        if (HasEarlierPendingDispatch(exclusiveTarget))
+            return false;
+
         foreach (KeyValuePair<long, Entry> pair in _entries)
         {
             if (pair.Key >= exclusiveTarget)

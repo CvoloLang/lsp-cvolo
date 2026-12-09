@@ -1,3 +1,4 @@
+using Cvolo.LanguageServer.Core.Scheduling;
 using Cvolo.LanguageServer.Logging;
 using StreamJsonRpc;
 
@@ -11,24 +12,39 @@ namespace Cvolo.LanguageServer.Protocol;
 internal sealed class ConfigurationHandler(
     ILspLogger logger,
     Func<Newtonsoft.Json.Linq.JObject, bool> applyConfiguration,
-    Action requestRefresh)
+    Action requestRefresh,
+    Func<OrderedInputQueue?>? inputQueueAccessor = null)
 {
     [JsonRpcMethod("workspace/didChangeConfiguration", UseSingleObjectParameterDeserialization = true)]
     public void DidChangeConfiguration(DidChangeConfigurationParams? parameters)
     {
+        OrderedInputQueue? queue = inputQueueAccessor?.Invoke();
+        IngressSequence sequence = IngressScope.Current;
+        if (queue is null || sequence.IsNone)
+        {
+            ApplyConfiguration(parameters);
+            return;
+        }
+
+        queue.Attach(sequence, () => ApplyConfiguration(parameters));
+    }
+
+    private InputDisposition ApplyConfiguration(DidChangeConfigurationParams? parameters)
+    {
         if (parameters?.Settings is not { } settings)
         {
             logger.Debug("[didChangeConfiguration] notification without a settings payload; ignored.");
-            return;
+            return InputDisposition.Rejected;
         }
 
         if (!applyConfiguration(settings))
         {
             logger.Debug("[didChangeConfiguration] the editor intelligence settings are unchanged.");
-            return;
+            return InputDisposition.Rejected;
         }
 
         logger.Info("Editor intelligence settings changed; requesting a CodeLens and inlay hint refresh.");
         requestRefresh();
+        return InputDisposition.Applied;
     }
 }

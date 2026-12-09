@@ -270,7 +270,8 @@ internal sealed class LanguageServer(
         () => new ConfigurationHandler(
             logger,
             settings => _state.TryApplyConfiguration(settings),
-            () => EditorIntelligenceRefresh.RequestRefresh()));
+            () => EditorIntelligenceRefresh.RequestRefresh(),
+            () => Ingress?.Inputs));
 
     /// <summary>
     /// Server-to-client CodeLens and inlay-hint refresh coordinator. A refresh follows a concrete

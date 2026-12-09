@@ -3,9 +3,9 @@ namespace Cvolo.LanguageServer.Core.Scheduling;
 /// <summary>
 /// Owns the serialized ingress boundary introduced by INC "LSP Request
 /// Scheduling". The ingress <c>SynchronizationContext</c> assigns the next
-/// <see cref="IngressSequence"/> to every inbound frame in receive order; document
-/// input notifications then admit themselves into the <see cref="Inputs"/> writer
-/// order from their handler, and read requests wait at the same barrier before
+/// <see cref="IngressSequence"/> to every inbound frame in receive order and
+/// registers it before concurrent dispatch. State-changing notifications attach to
+/// the <see cref="Inputs"/> writer; read requests wait at the same barrier before
 /// capturing state.
 /// </summary>
 public sealed class IngressPipeline
