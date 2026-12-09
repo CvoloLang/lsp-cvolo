@@ -418,6 +418,37 @@ internal sealed partial class CvoloLanguageBackend(
 #endif
     }
 
+    public bool HasPackageLockChanged(BackendProject project)
+    {
+        if (!CanRetryPackageAnalysis(project))
+            return false;
+
+        var published = ((CvoloProjectSession)project).CapturePublished();
+        string? fingerprint = ReadPackageLockFingerprint(published.Project.ProjectPath);
+        return fingerprint is not null && !string.Equals(fingerprint, published.PackageLockFingerprint, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Reads only this project's lock. A missing or temporarily inaccessible
+    /// file is not evidence of a new valid graph; a later check can retry.
+    /// </summary>
+    private static string? ReadPackageLockFingerprint(string root)
+    {
+        try
+        {
+            using var stream = new FileStream(Path.Combine(root, "cvolo.lock.json"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream));
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     public bool CanRecoverPackageLock(BackendProject project, DocumentUri lockFile)
     {
         if (!CanRetryPackageAnalysis(project))
@@ -510,8 +541,11 @@ internal sealed partial class CvoloLanguageBackend(
 
                 try
                 {
+                    // Observe the lock before discovery, not after it: if it
+                    // changes during Advance, reconciliation must see it again.
+                    string? fingerprint = recoverPackageLock ? ReadPackageLockFingerprint(session.Project.ProjectPath) : null;
                     CvoloProject advanced = session.Project.Advance(overrides);
-                    return new ToolingBackendSnapshot(advanced.InitialSnapshot, session.Generation + 1, advanced, closedBaselines: diskBaselines);
+                    return new ToolingBackendSnapshot(advanced.InitialSnapshot, session.Generation + 1, advanced, closedBaselines: diskBaselines, packageLockFingerprint: fingerprint);
                 }
                 catch (Exception ex)
                 {
@@ -558,7 +592,7 @@ internal sealed partial class CvoloLanguageBackend(
                 session.SetDiskBaseline(documentId, source);
 
             if (staged.Generation != session.Generation)
-                session.CommitStaged(staged.Snapshot, staged.Generation, staged.AdvancedProject);
+                session.CommitStaged(staged.Snapshot, staged.Generation, staged.AdvancedProject, staged.PackageLockFingerprint);
 
             snapshot = CaptureCurrentSnapshot(project);
             return true;
@@ -710,6 +744,11 @@ internal sealed partial class CvoloLanguageBackend(
         // The workspace builds the same semantic universe as the compiler (project sources,
         // standard library, ProjectReference sources and package/.cvlib API units).
         var workspace = CvoloWorkspace.Create();
+        string? fingerprint = null;
+#if CVOLO_PARTIAL_PACKAGE_ANALYSIS
+        if (!looseWorkspace)
+            fingerprint = ReadPackageLockFingerprint(semanticRoot);
+#endif
         var project = looseWorkspace
             ? workspace.OpenProject(semanticRoot, _libraryPaths)
 #if CVOLO_PARTIAL_PACKAGE_ANALYSIS
@@ -723,7 +762,7 @@ internal sealed partial class CvoloLanguageBackend(
                 ? $"Opened loose Cvolo workspace '{semanticRoot}' with {_libraryPaths.Count} configured library path(s)."
                 : $"Opened Cvolo project '{semanticRoot}' from .cvlproj package/project metadata.");
         LogTiming("CreateSession", stopwatch, $"root='{semanticRoot}', loose={looseWorkspace}, documents={project.InitialSnapshot.Documents.Count}", 100);
-        return new CvoloProjectSession(workspace, project)
+        return new CvoloProjectSession(workspace, project, packageLockFingerprint: fingerprint)
         {
             Analysis = new GenerationAnalysisRegistry(_metrics),
         };
@@ -1360,13 +1399,13 @@ internal sealed class CvoloProjectSession : BackendProject
     /// Immutable publication unit. Readers must capture this reference once when
     /// they need more than one of the project, snapshot and generation values.
     /// </summary>
-    internal sealed record PublishedState(CvoloProject Project, ProjectSnapshot Snapshot, long Generation);
+    internal sealed record PublishedState(CvoloProject Project, ProjectSnapshot Snapshot, long Generation, string? PackageLockFingerprint);
 
-    public CvoloProjectSession(CvoloWorkspace workspace, CvoloProject project, bool isPackageSource = false)
+    public CvoloProjectSession(CvoloWorkspace workspace, CvoloProject project, bool isPackageSource = false, string? packageLockFingerprint = null)
     {
         Workspace = workspace;
         IsPackageSource = isPackageSource;
-        _published = new PublishedState(project, project.InitialSnapshot, 0);
+        _published = new PublishedState(project, project.InitialSnapshot, 0, packageLockFingerprint);
         _diskBaselines = project.InitialSnapshot.Documents
             .ToDictionary(pair => pair.Key, pair => pair.Value.Text);
     }
@@ -1478,9 +1517,10 @@ internal sealed class CvoloProjectSession : BackendProject
     /// Commits a staged snapshot at the specified generation without incrementing.
     /// Callers must hold <see cref="Gate"/>.
     /// </summary>
-    public void CommitStaged(ProjectSnapshot snapshot, long generation, CvoloProject? project = null)
+    public void CommitStaged(ProjectSnapshot snapshot, long generation, CvoloProject? project = null, string? packageLockFingerprint = null)
     {
-        Volatile.Write(ref _published, new PublishedState(project ?? Project, snapshot, generation));
+        var previous = CapturePublished();
+        Volatile.Write(ref _published, new PublishedState(project ?? previous.Project, snapshot, generation, packageLockFingerprint ?? previous.PackageLockFingerprint));
         Analysis?.Request(snapshot, generation);
     }
 }
@@ -1495,7 +1535,7 @@ internal sealed class CvoloDocumentHandle(DocumentId documentId, string? filePat
     public string? FilePath { get; } = filePath;
 }
 
-internal sealed class ToolingBackendSnapshot(ProjectSnapshot snapshot, long generation, CvoloProject? advancedProject = null, SourceText? restoredBaseline = null, (string Path, string Text)? editorOverlay = null, bool clearsEditorOverlay = false, IReadOnlyDictionary<DocumentId, SourceText>? closedBaselines = null) : BackendSnapshot
+internal sealed class ToolingBackendSnapshot(ProjectSnapshot snapshot, long generation, CvoloProject? advancedProject = null, SourceText? restoredBaseline = null, (string Path, string Text)? editorOverlay = null, bool clearsEditorOverlay = false, IReadOnlyDictionary<DocumentId, SourceText>? closedBaselines = null, string? packageLockFingerprint = null) : BackendSnapshot
 {
     public ProjectSnapshot Snapshot { get; } = snapshot;
 
@@ -1519,6 +1559,12 @@ internal sealed class ToolingBackendSnapshot(ProjectSnapshot snapshot, long gene
     /// Disk observations from a staged closed-file refresh, applied only on commit.
     /// </summary>
     public IReadOnlyDictionary<DocumentId, SourceText>? ClosedBaselines { get; } = closedBaselines;
+
+    /// <summary>
+    /// Lock content observed before this dependency refresh. Becomes the
+    /// reconciliation baseline only when the staged generation commits.
+    /// </summary>
+    public string? PackageLockFingerprint { get; } = packageLockFingerprint;
 }
 
 /// <summary>

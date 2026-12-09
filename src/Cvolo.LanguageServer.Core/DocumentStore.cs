@@ -521,6 +521,23 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
     }
 
     /// <summary>
+    /// Whether an open project can participate in targeted dependency recovery.
+    /// </summary>
+    public bool CanRetryPackageAnalysis(BackendProject project)
+    {
+        return HasOpenDocuments(project) && backend.CanRetryPackageAnalysis(project);
+    }
+
+    /// <summary>
+    /// Reconciles a missed host file event without rebuilding an unchanged graph.
+    /// The ordinary staged publication checks still guard concurrent editor inputs.
+    /// </summary>
+    public bool RecoverChangedPackageLock(BackendProject project)
+    {
+        return TryRecoverPackageAnalysis(project, null, requireChangedLock: true);
+    }
+
+    /// <summary>
     /// Retries the partial graph of an open document even if the lock has not
     /// changed. This is an explicit operation, not part of ordinary text edits.
     /// </summary>
@@ -536,14 +553,17 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
     /// Both explicit retries and lock notifications use the same staged
     /// recovery transaction, including the generation and membership checks.
     /// </summary>
-    private bool TryRecoverPackageAnalysis(BackendProject project, DocumentUri? lockFile)
+    private bool TryRecoverPackageAnalysis(BackendProject project, DocumentUri? lockFile, bool requireChangedLock = false)
     {
         for (int attempt = 0; attempt < ClosedRefreshAttempts; attempt++)
         {
             bool eligible = lockFile is { } changedLock
                 ? backend.CanRecoverPackageLock(project, changedLock)
                 : backend.CanRetryPackageAnalysis(project);
-            if (!eligible)
+            if (!eligible || !HasOpenDocuments(project))
+                return false;
+
+            if (requireChangedLock && !backend.HasPackageLockChanged(project))
                 return false;
 
             var refresh = PrepareClosedDocumentRefresh(project, recoverPackageLock: true);

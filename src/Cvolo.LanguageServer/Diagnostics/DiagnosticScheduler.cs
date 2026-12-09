@@ -12,11 +12,12 @@ namespace Cvolo.LanguageServer.Diagnostics;
 /// are coalesced; the newest snapshot wins. Stale snapshots are never published.
 /// Background work never blocks the JSON-RPC receive loop.
 /// </summary>
-internal sealed class DiagnosticScheduler(DocumentStore store, IDiagnosticPublisher publisher, ILspLogger logger) : IDisposable
+internal sealed class DiagnosticScheduler(DocumentStore store, IDiagnosticPublisher publisher, ILspLogger logger, Action? onPackageAnalysisChanged = null) : IDisposable
 {
     private const int FailureRecoveryThreshold = 3;
     // Do not parse/resolve the entire project for every intermediate keystroke.
     private static readonly TimeSpan EditQuietPeriod = TimeSpan.FromMilliseconds(350);
+    private static readonly TimeSpan PackageLockCheckPeriod = TimeSpan.FromSeconds(2);
 
     private readonly ConcurrentDictionary<BackendProject, ProjectWorker> _workers = new();
     private readonly ConcurrentDictionary<BackendProject, bool> _unavailable = new();
@@ -117,6 +118,33 @@ internal sealed class DiagnosticScheduler(DocumentStore store, IDiagnosticPublis
         }
     }
 
+    /// <summary>
+    /// A fallback for lost host watcher events. Runs off the ingress thread;
+    /// the store's staged commit rejects stale generations and closed overlays.
+    /// </summary>
+    private bool CanReconcile(BackendProject project)
+    {
+        return store.CanRetryPackageAnalysis(project);
+    }
+
+    private void ReconcilePackageLock(BackendProject project, ProjectWorker worker)
+    {
+        try
+        {
+            if (_stopped || worker.IsStopped || !store.RecoverChangedPackageLock(project))
+                return;
+
+            logger.Debug($"[package-lock] reconciled changed lock for project '{project}'.");
+            worker.Request();
+            if (!_stopped && !worker.IsStopped)
+                onPackageAnalysisChanged?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            logger.Warning($"[package-lock] reconciliation failed for project '{project}': {ex.Message}");
+        }
+    }
+
     private void HandleFailure(BackendProject project, ProjectWorker worker, DiagnosticRunContext? context, Exception ex)
     {
         logger.Error($"Diagnostic analysis failed for project '{project}': {ex.Message}");
@@ -153,6 +181,8 @@ internal sealed class DiagnosticScheduler(DocumentStore store, IDiagnosticPublis
         private bool _stopped;
         private int _consecutiveFailures;
         private string? _partialAnalysisMessage;
+        private Timer? _packageLockTimer;
+        private int _packageLockCheckRunning;
         private long _revision;
 
         public bool IsStopped
@@ -183,6 +213,8 @@ internal sealed class DiagnosticScheduler(DocumentStore store, IDiagnosticPublis
                 _stopped = true;
                 _pending = false;
                 _revision++;
+                _packageLockTimer?.Dispose();
+                _packageLockTimer = null;
             }
         }
 
@@ -199,7 +231,32 @@ internal sealed class DiagnosticScheduler(DocumentStore store, IDiagnosticPublis
                     return false;
 
                 _partialAnalysisMessage = message;
+                if (message is not null && owner.CanReconcile(project))
+                {
+                    _packageLockTimer ??= new Timer(CheckPackageLock, null, PackageLockCheckPeriod, PackageLockCheckPeriod);
+                }
+                else
+                {
+                    _packageLockTimer?.Dispose();
+                    _packageLockTimer = null;
+                }
+
                 return true;
+            }
+        }
+
+        private void CheckPackageLock(object? state)
+        {
+            if (Interlocked.Exchange(ref _packageLockCheckRunning, 1) != 0)
+                return;
+
+            try
+            {
+                owner.ReconcilePackageLock(project, this);
+            }
+            finally
+            {
+                Volatile.Write(ref _packageLockCheckRunning, 0);
             }
         }
 

@@ -139,6 +139,15 @@ internal interface ILanguageBackend
     }
 
     /// <summary>
+    /// Detects a package lock content change independently of host file events.
+    /// Called only for open partial projects, outside the publication gate.
+    /// </summary>
+    bool HasPackageLockChanged(BackendProject project)
+    {
+        return false;
+    }
+
+    /// <summary>
     /// Matches a changed package lock to a project eligible for dependency recovery.
     /// Must not read files or mutate the project.
     /// </summary>

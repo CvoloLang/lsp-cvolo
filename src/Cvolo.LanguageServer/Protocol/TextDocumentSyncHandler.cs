@@ -73,7 +73,7 @@ internal sealed class TextDocumentSyncHandler(
 
     private DiagnosticPublisher Publisher => GetOrCreate(ref _publisher, () => new DiagnosticPublisher(logger, diagnostics));
 
-    private DiagnosticScheduler Scheduler => GetOrCreate(ref _scheduler, () => new DiagnosticScheduler(Store, Publisher, logger));
+    private DiagnosticScheduler Scheduler => GetOrCreate(ref _scheduler, () => new DiagnosticScheduler(Store, Publisher, logger, onPackageAnalysisChanged));
 
     [JsonRpcMethod(Methods.TextDocumentDidOpenName, UseSingleObjectParameterDeserialization = true)]
     public void DidOpen(DidOpenTextDocumentParams? parameters)
