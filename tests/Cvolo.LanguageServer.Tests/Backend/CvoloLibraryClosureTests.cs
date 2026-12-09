@@ -132,6 +132,63 @@ public class CvoloLibraryClosureTests : IDisposable
         Assert.DoesNotContain(snapshot.Snapshot.Documents.Values, IsConsole);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReimportingSdk_PreservesDocumentIdentity(bool staged)
+    {
+        var session = (CvoloProjectSession)_backend.OpenProject(MainUri)!;
+        var handle = _backend.Resolve(session, MainUri);
+        const string imported = "using System;\nint Main() { Console.WriteLine(\"hi\"); return 0; }\n";
+        const string removed = "int Main() { return 0; }\n";
+
+        ToolingBackendSnapshot Apply(string text)
+        {
+            if (!staged)
+                return (ToolingBackendSnapshot)_backend.UpdateDocument(session, handle, text);
+
+            var (snapshot, generation) = _backend.StageDocumentUpdate(session, handle, text);
+            _backend.CommitDocumentUpdate(session, handle, snapshot, generation);
+            return (ToolingBackendSnapshot)snapshot;
+        }
+
+        var first = Apply(imported);
+        var console = Assert.Single(first.Snapshot.Documents.Values, IsConsole);
+
+        var second = Apply(removed);
+        Assert.DoesNotContain(second.Snapshot.Documents.Values, IsConsole);
+
+        var third = Apply(imported);
+        var reimported = Assert.Single(third.Snapshot.Documents.Values, IsConsole);
+        Assert.Equal(console.Id, reimported.Id);
+        Assert.Equal(first.Snapshot.ProjectId, third.Snapshot.ProjectId);
+        Assert.Contains(first.Snapshot.Documents.Values, IsConsole);
+        Assert.DoesNotContain(second.Snapshot.Documents.Values, IsConsole);
+    }
+
+    [Fact]
+    public void ClosureRefresh_PreservesOtherUnsavedDocuments()
+    {
+        using var workspace = TestWorkspace.CreateProject(["main.cvl", "helper.cvl"], file =>
+            file == "main.cvl" ? "int Main() { return 0; }\n" : "int Helper() { return 1; }\n");
+        var backend = new CvoloLanguageBackend([workspace.DirectoryPath], null, _logger);
+        var mainUri = DocumentUri.Create(workspace.PathOf("main.cvl"));
+        var helperUri = DocumentUri.Create(workspace.PathOf("helper.cvl"));
+        var session = (CvoloProjectSession)backend.OpenProject(mainUri)!;
+        var main = backend.Resolve(session, mainUri);
+        var helper = (CvoloDocumentHandle)backend.Resolve(session, helperUri);
+        const string unsaved = "int Helper() { return 42; }\n";
+
+        var before = (ToolingBackendSnapshot)backend.UpdateDocument(session, helper, unsaved);
+        var after = (ToolingBackendSnapshot)backend.UpdateDocument(session, main,
+            "using System;\nint Main() { Console.WriteLine(\"hi\"); return Helper(); }\n");
+
+        Assert.Contains(after.Snapshot.Documents.Values, IsConsole);
+        Assert.Equal(unsaved, after.Snapshot.GetDocument(helper.DocumentId).Text.ToString());
+        Assert.Equal(unsaved, before.Snapshot.GetDocument(helper.DocumentId).Text.ToString());
+        Assert.Equal("int Helper() { return 1; }\n", File.ReadAllText(helperUri.LocalPath));
+    }
+
     [Fact]
     public void DefinitionIntoSelectedStd_UsesRealSourceFileUri()
     {

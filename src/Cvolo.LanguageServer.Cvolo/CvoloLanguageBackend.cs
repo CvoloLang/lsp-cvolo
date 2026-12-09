@@ -307,17 +307,9 @@ internal sealed partial class CvoloLanguageBackend(
             overrides[document.FilePath] = document.Text.ToString();
         overrides[filePath] = text;
 
-        // STAGE S1/S2 (Incremental Semantic Snapshots): capture the semantic input
-        // universe through a recording reader and rebuild a generation-owned snapshot
-        // from the captured bytes. The rebuild performs zero disk I/O and produces a
-        // fresh syntax/context tree, so an imported-file change never aliases the
-        // previous generation's analysis.
-        if (TryComputeImportClosureFromCapture(session, overrides, out ProjectSnapshot? capturedNext, out CvoloProject? capturedProject))
-        {
-            LogTiming("ComputeImportClosure(capture)", stopwatch, $"file='{filePath}', overrides={overrides.Count}, documents={capturedNext!.Documents.Count}", 100);
-            return (capturedNext!, capturedProject);
-        }
-
+        // The pinned Tooling 0.0.21.2 capture builder does not preserve library paths
+        // or the historical document ID map. Advance retains both and builds an owned snapshot.
+        // Revisit capture integration when Tooling can preserve the complete project state.
         try
         {
             CvoloProject advanced = session.Project.Advance(overrides);
@@ -328,63 +320,6 @@ internal sealed partial class CvoloLanguageBackend(
         {
             _logger.Write(CoreLogLevel.Warning, $"Import closure refresh failed for '{filePath}': {ex.Message}");
             return (session.Current.WithDocument(documentId, SourceText.From(text)), null);
-        }
-    }
-
-    private bool TryComputeImportClosureFromCapture(
-        CvoloProjectSession session,
-        IReadOnlyDictionary<string, string> overrides,
-        out ProjectSnapshot? next,
-        out CvoloProject? advancedProject)
-    {
-        next = null;
-        advancedProject = null;
-        try
-        {
-            var toolingAssembly = session.Workspace.GetType().Assembly;
-            Type? readerType = toolingAssembly.GetType("Cvolo.Compiler.Tooling.RecordingCompilerInputReader");
-            Type? fileSystemReaderType = toolingAssembly.GetType("Cvolo.Compiler.Tooling.FileSystemCompilerInputReader");
-            Type? requestType = toolingAssembly.GetType("Cvolo.Compiler.Tooling.ToolingCaptureRequest");
-            var captureMethod = session.Workspace.GetType().GetMethod("CaptureUniverseV1");
-            var buildMethod = session.Workspace.GetType().GetMethod("BuildSnapshotFromCaptureV1");
-            if (readerType is null || fileSystemReaderType is null || requestType is null || captureMethod is null || buildMethod is null)
-                return false;
-
-            object? fileSystemReader = fileSystemReaderType.GetProperty("Instance")?.GetValue(null);
-            if (fileSystemReader is null)
-                return false;
-
-            object? reader = Activator.CreateInstance(readerType, fileSystemReader);
-            object? request = Activator.CreateInstance(requestType, session.Project.ProjectPath, overrides, _libraryPaths, null, false);
-            if (reader is null || request is null)
-                return false;
-
-            object? capture = captureMethod.Invoke(session.Workspace, new[] { request, reader });
-            if (capture?.GetType().Name != "Captured")
-                return false;
-
-            object? frozenCapture = capture.GetType().GetProperty("Capture")?.GetValue(capture);
-            if (frozenCapture is null)
-                return false;
-
-            object? build = buildMethod.Invoke(session.Workspace, new[] { frozenCapture, session.Project });
-            if (build?.GetType().Name != "Ready")
-                return false;
-
-            if (build.GetType().GetProperty("Project")?.GetValue(build) is not CvoloProject readyProject ||
-                build.GetType().GetProperty("Snapshot")?.GetValue(build) is not ProjectSnapshot readySnapshot)
-                return false;
-
-            advancedProject = readyProject;
-            next = readySnapshot;
-            return true;
-        }
-        catch (Exception ex)
-        {
-            // Capture/build is an optimization over the in-process advance; any failure
-            // falls back to the legacy path rather than dropping the edit.
-            _logger.Write(CoreLogLevel.Debug, $"Capture-based import closure refresh unavailable: {ex.Message}");
-            return false;
         }
     }
 
