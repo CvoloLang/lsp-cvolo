@@ -102,13 +102,13 @@ internal sealed class DiagnosticScheduler(DocumentStore store, IDiagnosticPublis
                     if (synchronized.Length > 0)
                     {
                         if (worker.UpdatePartialAnalysisMessage(run.PartialAnalysisMessage) && run.PartialAnalysisMessage is { } message)
-                            publisher.ShowPartialAnalysis(message);
+                            _publisher.ShowPartialAnalysis(message);
 
                         worker.Publish(context with { Targets = synchronized }, run);
                     }
 
                     if (unavailable.Length > 0)
-                        publisher.PublishUnavailable(unavailable);
+                        _publisher.PublishUnavailable(unavailable);
                 });
             if (!committed)
                 logger.Debug($"[diag] discarded stale diagnostics for project '{project}'.");
@@ -163,7 +163,7 @@ internal sealed class DiagnosticScheduler(DocumentStore store, IDiagnosticPublis
             store.TryCommitDiagnostics(context, eligible =>
             {
                 if (!_stopped && !worker.IsStopped)
-                    publisher.PublishUnavailable(eligible);
+                    _publisher.PublishUnavailable(eligible);
             });
         }
         catch (Exception publishEx)

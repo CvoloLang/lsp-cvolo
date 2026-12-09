@@ -29,6 +29,25 @@ public class CvoloDiagnosticAdapterTests : IDisposable
 
     private DocumentUri LibUri => DocumentUri.Create(_workspace.PathOf("lib.cvl"));
 
+    /// <summary>
+    /// Direct package failures map to their own XML element, while transitive
+    /// failures without a direct reference map to the project element.
+    /// </summary>
+    [Theory]
+    [InlineData("GLFW", "PackageReference", 1)]
+    [InlineData("opengl", "PackageReference", 2)]
+    [InlineData("Transitive", "Project", 0)]
+    public void PackageDiagnosticLocation_UsesMatchingManifestElement(string packageId, string expected, int line)
+    {
+        File.WriteAllText(_workspace.ProjectFilePath,
+            "<Project>\n  <PackageReference Include=\"GLFW\" />\n  <PackageReference Include=\"OpenGL\" />\n</Project>");
+        Assert.True(PackageDiagnosticLocation.TryRead(_workspace.DirectoryPath, out var manifest));
+        var span = manifest.FindPackage(packageId);
+        Assert.Equal(expected, manifest.Text.Substring(span.Start, span.Length));
+        Assert.True(new LineIndex(manifest.Text).TryGetPosition(span.Start, out var position));
+        Assert.Equal(line, position.Line);
+    }
+
     [Fact]
     public void ValidDocument_ProducesNoDiagnostics()
     {

@@ -281,6 +281,41 @@ public class DiagnosticSchedulerTests
         await WaitUntil(() => harness.Publisher.UnavailableCalls >= 1, "recovery after reset");
     }
 
+    /// <summary>
+    /// The project diagnostic belongs to the open project lifetime and must be
+    /// cleared on recovery as well as on closing the last source document.
+    /// </summary>
+    [Fact]
+    public async Task PartialAnalysis_ClearsManifestOnRecoveryAndDrain()
+    {
+        var harness = new Harness();
+        using var scheduler = harness.Scheduler;
+        var manifest = DocumentUri.Create(Path.Combine(Path.GetTempPath(), "diagnostic-test.cvlproj"));
+        harness.Backend.OnGetDiagnostics = (snapshot, targets) => EmptyRun(snapshot) with
+        {
+            PartialAnalysisMessage = ((FakeSnapshot)snapshot).Texts[DocA] == "complete" ? null : "Package is obsolete.",
+            ProjectDiagnosticDocument = ((FakeSnapshot)snapshot).Texts[DocA] == "complete" ? null : manifest,
+        };
+
+        Assert.NotNull(harness.Store.Open(DocA, "cvolo", 1, "partial"));
+        Assert.True(harness.Store.TryGetProject(DocA, out BackendProject? project));
+        scheduler.Schedule(project);
+        await WaitUntil(() => harness.Publisher.Publishes.Count == 1, "manifest diagnostic published");
+        Assert.Equal(manifest, harness.Publisher.Publishes.Last().Run.ProjectDiagnosticDocument);
+
+        Assert.NotNull(harness.Store.ApplyChanges(DocA, 2, [new DocumentChange(null, "complete")]));
+        scheduler.Schedule(project);
+        await WaitUntil(() => harness.Publisher.Publishes.Count == 2, "complete project published");
+        Assert.Equal(manifest, Assert.Single(harness.Publisher.Empties));
+
+        Assert.NotNull(harness.Store.ApplyChanges(DocA, 3, [new DocumentChange(null, "partial")]));
+        scheduler.Schedule(project);
+        await WaitUntil(() => harness.Publisher.Publishes.Count == 3, "manifest diagnostic republished");
+        harness.Store.Close(DocA);
+        scheduler.OnProjectDrained(project);
+        Assert.Equal(new[] { manifest, manifest }, harness.Publisher.Empties);
+    }
+
     [Fact]
     public async Task ClosingLastDocument_ResetsFailureCount()
     {
