@@ -1,4 +1,5 @@
 using Cvolo.Compiler.Tooling;
+using Cvolo.LanguageServer.Core;
 using Cvolo.LanguageServer.Core.Documents;
 using Cvolo.LanguageServer.Core.Logging;
 using Cvolo.LanguageServer.Cvolo;
@@ -394,6 +395,54 @@ public class CvoloLibraryClosureTests : IDisposable
         Assert.Same(removed.Snapshot, restored.Snapshot);
         Assert.DoesNotContain(restored.Snapshot.Documents.Values, IsConsole);
         Assert.True(_backend.IsCurrentSnapshot(session, restored));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DetachedSdkEditor_PreservesTextAndRecoversOnReimport(bool closeWhileDetached)
+    {
+        var store = new DocumentStore(_backend, _logger);
+        const string imported = "using System;\nint Main() { Console.WriteLine(\"hi\"); return 0; }";
+        const string removed = "int Main() { return 0; }";
+        Assert.NotNull(store.Open(MainUri, "cvolo", 1, imported));
+        Assert.True(store.TryCapture(MainUri, out var initial));
+        var snapshot = ((ToolingBackendSnapshot)initial.CurrentProjectSnapshot).Snapshot;
+        var console = Assert.Single(snapshot.Documents.Values, IsConsole);
+        var consoleUri = DocumentUri.Create(console.FilePath);
+        string disk = console.Text.ToString();
+
+        var opened = store.Open(consoleUri, "cvolo", 1, disk + "\n// first overlay");
+        Assert.NotNull(opened);
+        Assert.True(store.TryCapture(consoleUri, out var original));
+        Assert.NotNull(store.ApplyChanges(MainUri, 2, [new DocumentChange(null, removed)]));
+
+        Assert.False(store.TryCapture(consoleUri, out _));
+        Assert.False(store.TryCaptureSemanticEdit(consoleUri, out _));
+        const string suffix = "\n// edited while detached";
+        Assert.NotNull(store.ApplyChanges(consoleUri, 2, [new DocumentChange(null, disk + suffix)]));
+        Assert.True(store.TryGet(consoleUri, out var detached));
+        Assert.Equal(disk + suffix, detached.Text);
+        Assert.False(store.TryCapture(consoleUri, out _));
+        Assert.True(store.TryCaptureDiagnosticRun(initial.Project, out var run));
+        Assert.False(Assert.Single(run.Targets, target => target.Uri == consoleUri).IsSynchronized);
+
+        if (closeWhileDetached)
+            Assert.NotNull(store.Close(consoleUri));
+
+        Assert.NotNull(store.ApplyChanges(MainUri, 3, [new DocumentChange(null, imported)]));
+        Assert.True(store.TryCapture(MainUri, out var main));
+        var current = ((ToolingBackendSnapshot)main.CurrentProjectSnapshot).Snapshot;
+        Assert.Equal(closeWhileDetached ? disk : disk + suffix, current.GetDocument(console.Id).Text.ToString());
+
+        if (!closeWhileDetached)
+        {
+            Assert.True(store.TryCapture(consoleUri, out var recovered));
+            Assert.Equal(opened.SessionId, recovered.SessionId);
+            Assert.Equal(2, recovered.Version.Value);
+            Assert.Equal(disk + suffix, recovered.Document.Text);
+            Assert.False(store.IsCurrent(original));
+        }
     }
 
     [Fact]

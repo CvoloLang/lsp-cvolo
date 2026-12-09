@@ -21,4 +21,11 @@ internal sealed record DiagnosticPublishTarget(
     DocumentUri Uri,
     DocumentSessionId SessionId,
     DocumentVersion Version,
-    BackendDocumentHandle Document);
+    BackendDocumentHandle Document)
+{
+    /// <summary>
+    /// False when the open editor text does not belong to the captured semantic universe.
+    /// Such a target receives an unavailable publication, not a successful empty analysis.
+    /// </summary>
+    public bool IsSynchronized { get; init; } = true;
+}

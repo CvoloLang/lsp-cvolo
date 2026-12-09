@@ -89,6 +89,14 @@ internal interface ILanguageBackend
     /// one project state.
     /// </summary>
     BackendSnapshot CaptureCurrentSnapshot(BackendProject project);
+
+    /// <summary>
+    /// Checks that a captured project snapshot contains the document with its exact editor text.
+    /// A document can temporarily leave the semantic universe while its editor session remains open.
+    /// Backends with fixed document membership use the default implementation.
+    /// </summary>
+    bool IsDocumentSynchronized(BackendSnapshot snapshot, BackendDocumentHandle handle, string text) => true;
+
     /// <summary>
     /// Refreshes closed project documents from disk while preserving editor-owned overlays for
     /// <paramref name="openDocuments"/>, then returns the coherent current snapshot. This keeps

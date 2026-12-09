@@ -70,7 +70,7 @@ internal sealed class DiagnosticScheduler(DocumentStore store, IDiagnosticPublis
         BackendDiagnosticRun run;
         try
         {
-            BackendDocumentHandle[] handles = context.Targets.Select(target => target.Document).ToArray();
+            BackendDocumentHandle[] handles = context.Targets.Where(target => target.IsSynchronized).Select(target => target.Document).ToArray();
             run = store.GetDiagnostics(context.CurrentProjectSnapshot, handles);
         }
         catch (Exception ex)
@@ -92,8 +92,16 @@ internal sealed class DiagnosticScheduler(DocumentStore store, IDiagnosticPublis
                 context,
                 eligible =>
                 {
-                    if (!_stopped && !worker.IsStopped)
-                        publisher.Publish(context with { Targets = eligible }, run);
+                    if (_stopped || worker.IsStopped)
+                        return;
+
+                    var synchronized = eligible.Where(target => target.IsSynchronized).ToArray();
+                    var unavailable = eligible.Where(target => !target.IsSynchronized).ToArray();
+                    if (synchronized.Length > 0)
+                        publisher.Publish(context with { Targets = synchronized }, run);
+
+                    if (unavailable.Length > 0)
+                        publisher.PublishUnavailable(unavailable);
                 });
             if (!committed)
                 logger.Debug($"[diag] discarded stale diagnostics for project '{project}'.");

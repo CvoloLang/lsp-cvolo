@@ -343,6 +343,13 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
                 // Interactive requests must not scan every closed source file under the publication gate.
                 // Closed-file synchronization still runs for diagnostic and semantic-edit captures.
                 BackendSnapshot currentProjectSnapshot = backend.CaptureCurrentSnapshot(current.Project);
+                if (!backend.IsDocumentSynchronized(currentProjectSnapshot, current.Handle, state.Text))
+                {
+                    _logger.Write(CoreLogLevel.Debug, $"Semantic capture unavailable for '{uri}': editor text is outside the current project snapshot.");
+                    context = default;
+                    return false;
+                }
+
                 context = new SemanticRequestContext(
                     state.Uri,
                     state.SessionId,
@@ -376,6 +383,12 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
 
             DocumentState state = current.State;
             BackendSnapshot currentProjectSnapshot = CaptureSynchronizedSnapshot(current.Project);
+            if (!backend.IsDocumentSynchronized(currentProjectSnapshot, current.Handle, state.Text))
+            {
+                context = null!;
+                return false;
+            }
+
             var semantic = new SemanticRequestContext(
                 state.Uri,
                 state.SessionId,
@@ -391,6 +404,9 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
                     continue;
 
                 var openState = pair.Value.State;
+                if (!backend.IsDocumentSynchronized(currentProjectSnapshot, pair.Value.Handle, openState.Text))
+                    continue;
+
                 open[openState.Uri] = new OpenDocumentEditState(
                     openState.Uri,
                     openState.SessionId,
@@ -449,7 +465,10 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
                 }
 
                 DocumentState state = pair.Value.State;
-                targets.Add(new DiagnosticPublishTarget(state.Uri, state.SessionId, state.Version, pair.Value.Handle));
+                targets.Add(new DiagnosticPublishTarget(state.Uri, state.SessionId, state.Version, pair.Value.Handle)
+                {
+                    IsSynchronized = backend.IsDocumentSynchronized(snapshot, pair.Value.Handle, state.Text),
+                });
             }
 
             context = new DiagnosticRunContext(project, snapshot, targets);

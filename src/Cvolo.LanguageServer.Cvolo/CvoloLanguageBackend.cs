@@ -137,7 +137,7 @@ internal sealed partial class CvoloLanguageBackend(
         var session = (CvoloProjectSession)project;
         if (session.Project.TryGetDocumentId(document.LocalPath, out DocumentId documentId))
         {
-            handle = new CvoloDocumentHandle(documentId);
+            handle = new CvoloDocumentHandle(documentId, document.LocalPath);
             LogTiming("TryResolveDocument", stopwatch, $"document='{document.LocalPath}', project='{session.Project.ProjectPath}', refreshed=false", 50);
             return true;
         }
@@ -146,7 +146,7 @@ internal sealed partial class CvoloLanguageBackend(
             && TryRefreshSession(session)
             && session.Project.TryGetDocumentId(document.LocalPath, out documentId))
         {
-            handle = new CvoloDocumentHandle(documentId);
+            handle = new CvoloDocumentHandle(documentId, document.LocalPath);
             LogTiming("TryResolveDocument", stopwatch, $"document='{document.LocalPath}', project='{session.Project.ProjectPath}', refreshed=true", 50);
             return true;
         }
@@ -170,6 +170,8 @@ internal sealed partial class CvoloLanguageBackend(
             var overrides = new Dictionary<string, string>(comparer);
             foreach (DocumentSnapshot document in session.Current.Documents.Values)
                 overrides[document.FilePath] = document.Text.ToString();
+
+            session.AddDetachedOverlays(overrides);
 
             try
             {
@@ -211,9 +213,10 @@ internal sealed partial class CvoloLanguageBackend(
 
         lock (session.Gate)
         {
-            ProjectSnapshot next = AdvanceSnapshot(session, document.DocumentId, text);
+            var (snapshot, generation) = StageDocumentUpdate(project, handle, text);
+            CommitDocumentUpdate(project, handle, snapshot, generation);
             LogTiming("UpdateDocument", stopwatch, $"project='{session.Project.ProjectPath}', documentId={document.DocumentId}, textLength={text.Length}, generation={session.Generation}", 50);
-            return new ToolingBackendSnapshot(next, session.Generation);
+            return snapshot;
         }
     }
 
@@ -228,7 +231,10 @@ internal sealed partial class CvoloLanguageBackend(
             long proposed = session.Generation + 1;
             var (next, advancedProject) = ComputeSnapshot(session, document.DocumentId, text);
             LogTiming("StageDocumentUpdate", stopwatch, $"project='{session.Project.ProjectPath}', documentId={document.DocumentId}, textLength={text.Length}, proposed={proposed}", 50);
-            return (new ToolingBackendSnapshot(next, proposed, advancedProject), proposed);
+            string path = session.Current.TryGetDocument(document.DocumentId, out DocumentSnapshot? current)
+                ? current.FilePath
+                : document.FilePath ?? throw new InvalidOperationException("The document has no source path.");
+            return (new ToolingBackendSnapshot(next, proposed, advancedProject, editorOverlay: (path, text)), proposed);
         }
     }
 
@@ -251,8 +257,14 @@ internal sealed partial class CvoloLanguageBackend(
             if (toolingSnapshot.AdvancedProject is { } advancedProject)
                 session.SetProject(advancedProject);
 
+            if (toolingSnapshot.ClearsEditorOverlay)
+                session.RemoveEditorOverlay(document.DocumentId);
+
             if (toolingSnapshot.RestoredBaseline is { } baseline)
                 session.SetDiskBaseline(document.DocumentId, baseline);
+
+            if (toolingSnapshot.EditorOverlay is { } overlay)
+                session.SetEditorOverlay(document.DocumentId, overlay.Path, overlay.Text);
 
             session.CommitStaged(toolingSnapshot.Snapshot, generationCommitted);
             LogTiming("CommitDocumentUpdate", stopwatch, $"project='{session.Project.ProjectPath}', documentId={document.DocumentId}, generation={generationCommitted}", 50);
@@ -286,22 +298,12 @@ internal sealed partial class CvoloLanguageBackend(
         {
             long proposed = session.Generation + 1;
             if (!session.Current.TryGetDocument(document.DocumentId, out _))
-                return (new ToolingBackendSnapshot(session.Current, proposed), proposed);
+                return (new ToolingBackendSnapshot(session.Current, proposed, clearsEditorOverlay: true), proposed);
 
             SourceText baseline = session.ReadDiskBaseline(document.DocumentId);
             var (next, advancedProject) = ComputeSnapshot(session, document.DocumentId, baseline.ToString());
-            return (new ToolingBackendSnapshot(next, proposed, advancedProject, baseline), proposed);
+            return (new ToolingBackendSnapshot(next, proposed, advancedProject, baseline, clearsEditorOverlay: true), proposed);
         }
-    }
-
-    private ProjectSnapshot AdvanceSnapshot(CvoloProjectSession session, DocumentId documentId, string text)
-    {
-        var (next, advancedProject) = ComputeSnapshot(session, documentId, text);
-        if (advancedProject is not null)
-            session.SetProject(advancedProject);
-
-        session.Advance(next);
-        return next;
     }
 
     /// <summary>
@@ -328,6 +330,8 @@ internal sealed partial class CvoloLanguageBackend(
         var overrides = new Dictionary<string, string>(comparer);
         foreach (DocumentSnapshot document in session.Current.Documents.Values)
             overrides[document.FilePath] = document.Text.ToString();
+
+        session.AddDetachedOverlays(overrides);
         overrides[filePath] = text;
 
         // The pinned Tooling 0.0.21.2 capture builder does not preserve library paths
@@ -364,6 +368,14 @@ internal sealed partial class CvoloLanguageBackend(
         {
             return new ToolingBackendSnapshot(session.Current, session.Generation);
         }
+    }
+
+    public bool IsDocumentSynchronized(BackendSnapshot snapshot, BackendDocumentHandle handle, string text)
+    {
+        var toolingSnapshot = ((ToolingBackendSnapshot)snapshot).Snapshot;
+        var document = (CvoloDocumentHandle)handle;
+        return toolingSnapshot.TryGetDocument(document.DocumentId, out DocumentSnapshot? source)
+            && string.Equals(source.Text.ToString(), text, StringComparison.Ordinal);
     }
 
     public BackendSnapshot SynchronizeClosedDocuments(BackendProject project, IReadOnlyList<BackendDocumentHandle> openDocuments)
@@ -425,6 +437,8 @@ internal sealed partial class CvoloLanguageBackend(
                     SourceText source = changes.TryGetValue(document.Id, out SourceText? updated) ? updated : document.Text;
                     overrides[document.FilePath] = source.ToString();
                 }
+
+                session.AddDetachedOverlays(overrides, openIds);
 
                 try
                 {
@@ -1206,6 +1220,7 @@ internal sealed partial class CvoloLanguageBackend(
 internal sealed class CvoloProjectSession : BackendProject
 {
     private readonly Dictionary<DocumentId, SourceText> _diskBaselines;
+    private readonly Dictionary<DocumentId, (string Path, string Text)> _editorOverlays = new();
 
     public CvoloProjectSession(CvoloWorkspace workspace, CvoloProject project, bool isPackageSource = false)
     {
@@ -1262,6 +1277,34 @@ internal sealed class CvoloProjectSession : BackendProject
         _diskBaselines[documentId] = source;
     }
 
+    /// <summary>
+    /// Tracks committed editor text independently of snapshot membership. Callers hold Gate.
+    /// </summary>
+    public void SetEditorOverlay(DocumentId documentId, string path, string text)
+    {
+        _editorOverlays[documentId] = (path, text);
+    }
+
+    public void RemoveEditorOverlay(DocumentId documentId)
+    {
+        _editorOverlays.Remove(documentId);
+    }
+
+    /// <summary>
+    /// Supplies overlays for open documents that left the closure. Tooling still decides which
+    /// documents belong to the next universe; an override does not force membership.
+    /// </summary>
+    public void AddDetachedOverlays(Dictionary<string, string> overrides, IReadOnlySet<DocumentId>? openIds = null)
+    {
+        foreach (var (documentId, overlay) in _editorOverlays)
+        {
+            if (Current.Documents.ContainsKey(documentId) || (openIds is not null && !openIds.Contains(documentId)))
+                continue;
+
+            overrides[overlay.Path] = overlay.Text;
+        }
+    }
+
     public void SetProject(CvoloProject project)
     {
         Project = project;
@@ -1305,12 +1348,14 @@ internal sealed class CvoloProjectSession : BackendProject
 /// <summary>
 /// Opaque document handle backed by the tooling's session-local DocumentId.
 /// </summary>
-internal sealed class CvoloDocumentHandle(DocumentId documentId) : BackendDocumentHandle
+internal sealed class CvoloDocumentHandle(DocumentId documentId, string? filePath = null) : BackendDocumentHandle
 {
     public DocumentId DocumentId { get; } = documentId;
+
+    public string? FilePath { get; } = filePath;
 }
 
-internal sealed class ToolingBackendSnapshot(ProjectSnapshot snapshot, long generation, CvoloProject? advancedProject = null, SourceText? restoredBaseline = null) : BackendSnapshot
+internal sealed class ToolingBackendSnapshot(ProjectSnapshot snapshot, long generation, CvoloProject? advancedProject = null, SourceText? restoredBaseline = null, (string Path, string Text)? editorOverlay = null, bool clearsEditorOverlay = false) : BackendSnapshot
 {
     public ProjectSnapshot Snapshot { get; } = snapshot;
 
@@ -1325,6 +1370,10 @@ internal sealed class ToolingBackendSnapshot(ProjectSnapshot snapshot, long gene
     /// The disk baseline observed during staging, recorded only if the close commits.
     /// </summary>
     public SourceText? RestoredBaseline { get; } = restoredBaseline;
+
+    public (string Path, string Text)? EditorOverlay { get; } = editorOverlay;
+
+    public bool ClearsEditorOverlay { get; } = clearsEditorOverlay;
 }
 
 /// <summary>
