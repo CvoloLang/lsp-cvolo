@@ -601,6 +601,49 @@ public class DocumentStoreTests
         Assert.Equal(2, retried.Document.Version.Value);
     }
 
+    /// <summary>
+    /// Exercises the actual JSON-RPC notification shapes and ingress ordering.
+    /// A later semantic request must observe the refreshed generation while
+    /// preserving the editor overlay, regardless of the host file watcher.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PackageRecoveryNotification_RefreshesOpenProjectBeforeRead(bool explicitRetry)
+    {
+        var (store, _, backend) = NewStore();
+        using var session = ProtocolSession.Start(storeFactory: () => store);
+        await session.Client.InitializeAsync().WithTimeout("initialize");
+        var document = DocumentUri.Create(Path.Combine(Path.GetTempPath(), "cvolo-wire-recovery", "Main.cvl"));
+        var lockFile = DocumentUri.Create(Path.Combine(Path.GetDirectoryName(document.LocalPath)!, "cvolo.lock.json"));
+        var uri = new Uri(document.LocalPath);
+
+        await session.Client.NotifyDidOpenAsync(uri, "cvolo", 1, "disk").WithTimeout("didOpen");
+        await session.Client.NotifyDidChangeAsync(uri, 2, new Microsoft.VisualStudio.LanguageServer.Protocol.TextDocumentContentChangeEvent { Text = "unsaved" }).WithTimeout("didChange");
+        await session.Client.CompletionAsync(uri, 0, 0).WithTimeout("read barrier");
+        Assert.True(store.TryCapture(document, out var before));
+        Assert.Equal("unsaved", before.Document.Text);
+        backend.RecoverableProject = before.Project;
+        backend.RecoverableLock = lockFile;
+
+        if (explicitRetry)
+        {
+            await session.Client.NotifyPackageAnalysisRetryAsync(uri).WithTimeout("retry notification");
+        }
+        else
+        {
+            await session.Client.NotifyPackageLockChangedAsync(new Uri(lockFile.LocalPath)).WithTimeout("watched files notification");
+        }
+
+        await session.Client.CompletionAsync(uri, 0, 0).WithTimeout("read after recovery");
+        Assert.False(store.IsCurrent(before));
+        Assert.True(store.TryCapture(document, out var after));
+        Assert.Equal(before.Document.SessionId, after.Document.SessionId);
+        Assert.Equal(2, after.Document.Version.Value);
+        Assert.Equal("unsaved", after.Document.Text);
+        Assert.Equal("unsaved", Assert.IsType<FakeSnapshot>(after.CurrentProjectSnapshot).Text);
+    }
+
     private sealed class FakeBackend : ILanguageBackend
     {
         private readonly object _gate = new();

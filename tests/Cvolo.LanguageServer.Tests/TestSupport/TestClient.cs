@@ -121,6 +121,19 @@ internal sealed class TestClient : IDisposable
         });
     }
 
+    public Task NotifyPackageLockChangedAsync(Uri uri)
+    {
+        return _rpc.NotifyWithParameterObjectAsync("workspace/didChangeWatchedFiles", new
+        {
+            changes = new[] { new { uri = uri.AbsoluteUri, type = 2 } },
+        });
+    }
+
+    public Task NotifyPackageAnalysisRetryAsync(Uri uri)
+    {
+        return _rpc.NotifyWithParameterObjectAsync("cvolo/retryPackageAnalysis", new { uri = uri.AbsoluteUri });
+    }
+
     public Task<CompletionList?> CompletionAsync(Uri uri, int line, int character)
     {
         return _rpc.InvokeWithParameterObjectAsync<CompletionList?>(
