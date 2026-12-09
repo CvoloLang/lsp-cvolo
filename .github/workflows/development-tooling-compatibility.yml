@@ -11,7 +11,8 @@ permissions:
 
 env:
   # Candidate revision including the partial-analysis snapshot API.
-  CVOLO_CANDIDATE_COMMIT: be48a91eab12822afd67d1004574ae6664a7e662
+  CVOLO_CANDIDATE_COMMIT: d9f8d6a3d14a6904deedc7bc7337ff6c21d76010
+  CVOLO_CANDIDATE_TOOLING_VERSION: '0.0.21.3'
 
 jobs:
   integration:
@@ -43,6 +44,7 @@ jobs:
           -CompilerSource ".dev-compiler"
           -ExpectedCommit "$env:CVOLO_CANDIDATE_COMMIT"
           -ExpectedTargetFramework "net11.0"
+          -ExpectedToolingVersion "$env:CVOLO_CANDIDATE_TOOLING_VERSION"
           -EnablePartialPackageAnalysis
 
       - name: Restore server (locked)

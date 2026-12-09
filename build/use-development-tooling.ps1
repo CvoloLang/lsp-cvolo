@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory = $true)][string]$CompilerSource,
     [Parameter(Mandatory = $true)][string]$ExpectedCommit,
     [string]$ExpectedTargetFramework,
+    [string]$ExpectedToolingVersion,
     [switch]$EnablePartialPackageAnalysis
 )
 $ErrorActionPreference = 'Stop'
@@ -19,7 +20,10 @@ $actualCommit = (& git -C $source rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or $actualCommit -ne $ExpectedCommit) {
     throw "Compiler checkout mismatch: expected $ExpectedCommit, got $actualCommit"
 }
-$version = (Get-Content (Join-Path $root 'tooling.version') -Raw).Trim()
+$version = $ExpectedToolingVersion
+if ([string]::IsNullOrWhiteSpace($version)) {
+    $version = (Get-Content (Join-Path $root 'tooling.version') -Raw).Trim()
+}
 $compatibility = (Get-Content (Join-Path $root 'compiler-compatibility.version') -Raw).Trim()
 $outputDir = (Join-Path $root 'artifacts/tooling/development-pinned') + [System.IO.Path]::DirectorySeparatorChar
 # SDK resolution must follow the compiler checkout, not the LSP global.json.
