@@ -11,7 +11,7 @@ permissions:
 
 env:
   # Fully tested compiler revision containing the editor recovery fixes.
-  CVOLO_CANDIDATE_COMMIT: 7516794cfc987d1f23b5800c79aef63799d01653
+  CVOLO_CANDIDATE_COMMIT: fa2800667bafc4944fe106d6868241db134a0c05
 
 jobs:
   integration:

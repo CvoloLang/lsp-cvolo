@@ -21,13 +21,13 @@ public class UriPublicationLaneTests
         {
             Interlocked.Increment(ref inFlight);
             maxInFlight = Math.Max(maxInFlight, Volatile.Read(ref inFlight));
-            started.Enqueue((payload, sequence));
             var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             lock (gates)
             {
                 gates.Add(gate);
             }
 
+            started.Enqueue((payload, sequence));
             return gate.Task.ContinueWith(_ => Interlocked.Decrement(ref inFlight), TaskScheduler.Default);
         }
 
@@ -43,7 +43,8 @@ public class UriPublicationLaneTests
         await WaitUntil(() => started.Count >= 2);
 
         Release(gates, 1);
-        await WaitUntil(() => lane.DroppedCount == 1);
+        await WaitUntil(() => lane.LastPublishedSequence == 3);
+        Assert.Equal(1, lane.DroppedCount);
 
         Assert.Equal(1, maxInFlight);
         Assert.Equal(3, lane.LastEnqueuedSequence);
@@ -58,13 +59,13 @@ public class UriPublicationLaneTests
 
         Task Send(PublishDiagnosticsPayload payload, long sequence)
         {
-            started.Enqueue(sequence);
             var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             lock (gates)
             {
                 gates.Add(gate);
             }
 
+            started.Enqueue(sequence);
             return gate.Task;
         }
 
@@ -108,7 +109,7 @@ public class UriPublicationLaneTests
         var lane = new UriPublicationLane(Send);
 
         lane.Enqueue(Payload("file:///d:/a.cvl", 0));
-        await WaitUntil(() => gates.Count == 1);
+        await WaitUntil(() => GateCount(gates) == 1);
 
         for (int i = 1; i < 5; i++)
         {
@@ -116,7 +117,7 @@ public class UriPublicationLaneTests
         }
 
         Release(gates, 0);
-        await WaitUntil(() => gates.Count == 2);
+        await WaitUntil(() => GateCount(gates) == 2);
 
         Release(gates, 1);
         await WaitUntil(() => lane.LastPublishedSequence == 5);
@@ -152,6 +153,14 @@ public class UriPublicationLaneTests
         await Task.Delay(50);
 
         Assert.Equal(new long[] { 1 }, started.ToArray());
+    }
+
+    private static int GateCount(List<TaskCompletionSource> gates)
+    {
+        lock (gates)
+        {
+            return gates.Count;
+        }
     }
 
     private static void Release(List<TaskCompletionSource> gates, int index)
