@@ -31,8 +31,9 @@ internal sealed class AnchoredActionRegistry
     private const int MaxEntries = 512;
 
     private readonly Lock _gate = new();
-    private readonly Dictionary<string, AnchoredActionRecord> _entries = new(StringComparer.Ordinal);
-    private readonly Queue<string> _order = new();
+    // Keep insertion order and records in one bounded collection. Consuming a
+    // token must remove its ordering entry too, not leave a tombstone behind.
+    private readonly OrderedDictionary<string, AnchoredActionRecord> _entries = new(StringComparer.Ordinal);
 
     /// <summary>Stores a record and returns the opaque token that names it.</summary>
     public string Mint(AnchoredActionRecord record)
@@ -40,11 +41,10 @@ internal sealed class AnchoredActionRegistry
         string token = Guid.NewGuid().ToString("N");
         lock (_gate)
         {
-            _entries[token] = record;
-            _order.Enqueue(token);
-            while (_entries.Count > MaxEntries && _order.TryDequeue(out string? oldest))
+            _entries.Add(token, record);
+            if (_entries.Count > MaxEntries)
             {
-                _entries.Remove(oldest);
+                _entries.RemoveAt(0);
             }
         }
 
@@ -75,7 +75,6 @@ internal sealed class AnchoredActionRegistry
         lock (_gate)
         {
             _entries.Clear();
-            _order.Clear();
         }
     }
 }

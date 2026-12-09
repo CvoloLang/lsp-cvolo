@@ -85,6 +85,42 @@ public class AnchoredLensBridgeTests : IDisposable
     private sealed class FakeSymbolHandle : BackendSymbolHandle;
 
     [Fact]
+    public async Task Registry_ConsumedActionsDoNotDisplaceLiveLensTokens()
+    {
+        await StartAsync();
+        await OpenAsync();
+        Assert.True(_store.TryCapture(CoreUri, out var context));
+        var registry = new AnchoredActionRegistry();
+        var lens = new AnchoredActionRecord(CoreUri, BackendCodeLensKind.References, 4, context, IsAction: false);
+        string oldest = registry.Mint(lens);
+
+        for (int i = 0; i < 2048; i++)
+        {
+            string token = registry.Mint(lens with { IsAction = true });
+            Assert.True(registry.TryConsume(token, out var consumed));
+            Assert.True(consumed.IsAction);
+            Assert.False(registry.TryGet(token, out _));
+        }
+
+        Assert.True(registry.TryGet(oldest, out var retained));
+        Assert.Same(lens, retained);
+
+        // Only live entries count toward the FIFO capacity.
+        for (int i = 0; i < 511; i++)
+        {
+            registry.Mint(lens);
+        }
+
+        Assert.True(registry.TryGet(oldest, out _));
+        string newest = registry.Mint(lens);
+        Assert.False(registry.TryGet(oldest, out _));
+        Assert.True(registry.TryGet(newest, out _));
+
+        registry.Clear();
+        Assert.False(registry.TryGet(newest, out _));
+    }
+
+    [Fact]
     public async Task AnUnknownLensToken_ResolvesToUnavailable()
     {
         await StartAsync();
