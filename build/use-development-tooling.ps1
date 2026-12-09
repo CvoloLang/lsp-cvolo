@@ -21,11 +21,12 @@ if ($LASTEXITCODE -ne 0 -or $actualCommit -ne $ExpectedCommit) {
 $version = (Get-Content (Join-Path $root 'tooling.version') -Raw).Trim()
 $compatibility = (Get-Content (Join-Path $root 'compiler-compatibility.version') -Raw).Trim()
 $outputDir = (Join-Path $root 'artifacts/tooling/development-pinned') + [System.IO.Path]::DirectorySeparatorChar
-# An explicit candidate TFM applies to the entire referenced project graph.
-# Ordinary development builds keep the compiler checkout's default.
+# TargetFramework is negotiated separately for project references by MSBuild.
+# Pass the compiler's graph-wide framework selector instead; the manifest
+# check below rejects a checkout that does not support this option.
 $frameworkArgs = @()
 if ($TargetFramework) {
-    $frameworkArgs += "-p:TargetFramework=$TargetFramework"
+    $frameworkArgs += "-p:CvoloTargetFramework=$TargetFramework"
 }
 & dotnet restore $project --nologo @frameworkArgs
 if ($LASTEXITCODE -ne 0) { throw 'Tooling restore failed' }

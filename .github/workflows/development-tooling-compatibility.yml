@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 env:
-  # Last fully green compiler CI, including compact initializer recovery.
-  CVOLO_CANDIDATE_COMMIT: 46a1696bcc5592b16c71d3095937ea7653884787
+  # Explicit graph-wide framework selection; includes all editor recovery fixes.
+  CVOLO_CANDIDATE_COMMIT: f20f4e46af30f3c22d57b5d54ef1479e03adf34b
   CVOLO_CANDIDATE_FRAMEWORK: net10.0
 
 jobs:
