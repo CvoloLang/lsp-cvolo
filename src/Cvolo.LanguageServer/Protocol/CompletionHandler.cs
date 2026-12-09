@@ -189,6 +189,11 @@ internal sealed class CompletionHandler(
         if (sessionEffective == BackendCompletionResolvableFields.None)
             return item;
 
+        // Known tokens require the same publication ordering as completion itself.
+        // On timeout there is no safe enrichment; retain the original item.
+        if (!await Store.WaitForInputsAsync(RequestBarrier.Timeout, cancellationToken).ConfigureAwait(false))
+            return item;
+
         // Early freshness: an entry whose document or project snapshot has moved on is evicted.
         if (!Store.IsCurrent(entry.Context))
         {

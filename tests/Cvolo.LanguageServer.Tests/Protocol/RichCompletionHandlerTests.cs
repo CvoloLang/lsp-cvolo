@@ -3,6 +3,7 @@ using Cvolo.LanguageServer.Core;
 using Cvolo.LanguageServer.Core.Completion;
 using Cvolo.LanguageServer.Core.Diagnostics;
 using Cvolo.LanguageServer.Core.Documents;
+using Cvolo.LanguageServer.Core.Scheduling;
 using Cvolo.LanguageServer.Protocol;
 using Cvolo.LanguageServer.Tests.TestSupport;
 using Microsoft.VisualStudio.LanguageServer.Protocol;
@@ -444,12 +445,36 @@ public class RichCompletionHandlerTests : IDisposable
         CompletionItem item = Assert.Single(completed!.Items);
         Assert.NotNull(item.Data);
 
-        await _session.Client.NotifyDidChangeAsync(_workspace.DocumentUri("a.cvl"), 2, new TextDocumentContentChangeEvent { Text = "int main() { return 1; }\n" });
-        var coreUri = DocumentUri.Create(_workspace.PathOf("a.cvl"));
-        await _session.Client.WaitUntilAsync(() => _store.TryGet(coreUri, out var state) && state.Version.Value == 2, "a.cvl advanced to v2");
+        var barrier = new ObservedInputBarrier(Assert.IsAssignableFrom<IInputBarrier>(_store.InputBarrier));
+        _store.InputBarrier = barrier;
+        var updateEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseUpdate = new ManualResetEventSlim(false);
+        _backend.BeforeDocumentUpdate = () =>
+        {
+            updateEntered.TrySetResult();
+            if (!releaseUpdate.Wait(TimeSpan.FromSeconds(10)))
+                throw new TimeoutException("Resolve did not enter the input barrier.");
+        };
 
-        var resolved = await _session.Client.ResolveCompletionItemAsync(item).WithTimeout("stale resolve");
+        Task<CompletionItem?> resolve;
+        try
+        {
+            await _session.Client.NotifyDidChangeAsync(_workspace.DocumentUri("a.cvl"), 2, new TextDocumentContentChangeEvent { Text = "int main() { return 1; }\n" }).WithTimeout("didChange");
+            await updateEntered.Task.WithTimeout("pending didChange");
 
+            resolve = _session.Client.ResolveCompletionItemAsync(item);
+            await barrier.Entered.WithTimeout("resolve input barrier");
+            Assert.False(resolve.IsCompleted);
+            Assert.Equal(0, _backend.ResolveCalls);
+        }
+        finally
+        {
+            releaseUpdate.Set();
+            _backend.BeforeDocumentUpdate = null;
+        }
+
+        var resolved = await resolve.WithTimeout("stale resolve");
+        Assert.Equal(0, _backend.ResolveCalls);
         Assert.NotNull(resolved);
         Assert.Equal("F", resolved!.Label);
         Assert.Null(resolved.Detail);

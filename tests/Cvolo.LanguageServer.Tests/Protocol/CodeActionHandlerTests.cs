@@ -2,6 +2,7 @@ using Cvolo.LanguageServer.Core;
 using Cvolo.LanguageServer.Core.Backend;
 using Cvolo.LanguageServer.Core.Diagnostics;
 using Cvolo.LanguageServer.Core.Documents;
+using Cvolo.LanguageServer.Core.Scheduling;
 using Cvolo.LanguageServer.Diagnostics;
 using Cvolo.LanguageServer.Protocol;
 using Cvolo.LanguageServer.Tests.TestSupport;
@@ -220,16 +221,39 @@ public class CodeActionHandlerTests : IDisposable
             ["data"] = action.Data,
         };
 
-        await _session.Client
-            .NotifyDidChangeAsync(_workspace.DocumentUri("a.cvl"), 2, new TextDocumentContentChangeEvent { Text = DocumentText + "\n" })
-            .WithTimeout("didChange");
-        await _session.Client.DrainNotificationsAsync().WithTimeout("drain");
+        var barrier = new ObservedInputBarrier(Assert.IsAssignableFrom<IInputBarrier>(_store.InputBarrier));
+        _store.InputBarrier = barrier;
+        var updateEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseUpdate = new ManualResetEventSlim(false);
+        _backend.BeforeDocumentUpdate = () =>
+        {
+            updateEntered.TrySetResult();
+            if (!releaseUpdate.Wait(TimeSpan.FromSeconds(10)))
+                throw new TimeoutException("Resolve did not enter the input barrier.");
+        };
 
-        RemoteRpcException error = await _session.Client
-            .ExpectErrorAsync("codeAction/resolve", request)
-            .WithTimeout("resolve");
+        Task<RemoteRpcException> resolve;
+        try
+        {
+            await _session.Client
+                .NotifyDidChangeAsync(_workspace.DocumentUri("a.cvl"), 2, new TextDocumentContentChangeEvent { Text = DocumentText + "\n" })
+                .WithTimeout("didChange");
+            await updateEntered.Task.WithTimeout("pending didChange");
 
+            resolve = _session.Client.ExpectErrorAsync("codeAction/resolve", request);
+            await barrier.Entered.WithTimeout("resolve input barrier");
+            Assert.False(resolve.IsCompleted);
+            Assert.Equal(0, _backend.ResolveCodeFixCalls);
+        }
+        finally
+        {
+            releaseUpdate.Set();
+            _backend.BeforeDocumentUpdate = null;
+        }
+
+        RemoteRpcException error = await resolve.WithTimeout("resolve");
         Assert.Equal(-32801, (int?)error.ErrorCode);
+        Assert.Equal(0, _backend.ResolveCodeFixCalls);
     }
 
     [Fact]

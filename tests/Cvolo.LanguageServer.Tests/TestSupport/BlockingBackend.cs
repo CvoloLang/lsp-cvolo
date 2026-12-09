@@ -69,8 +69,15 @@ internal sealed class BlockingBackend : ILanguageBackend
         return true;
     }
 
+    /// <summary>
+    /// Allows tests to suspend a document update before the fake project advances.
+    /// </summary>
+    public Action? BeforeDocumentUpdate { get; set; }
+
     public BackendSnapshot UpdateDocument(BackendProject project, BackendDocumentHandle handle, string text)
     {
+        BeforeDocumentUpdate?.Invoke();
+
         lock (_gate)
         {
             var fake = (FakeProject)project;

@@ -140,7 +140,9 @@ internal sealed class CodeActionHandler(
         if (!resolveStore.TryGet(token, out CodeActionResolveEntry entry))
             throw RequestFailed(ResolveFallbackMessage);
 
-        cancellationToken.ThrowIfCancellationRequested();
+        // A resolve arriving after didChange must not inspect the old generation
+        // while that earlier notification is still queued for publication.
+        await RequestBarrier.WaitAsync(Store, cancellationToken);
 
         var semantic = entry.Context.Semantic;
         if (!Store.IsCurrent(semantic))
