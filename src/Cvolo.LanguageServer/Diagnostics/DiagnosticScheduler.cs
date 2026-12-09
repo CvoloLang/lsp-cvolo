@@ -19,6 +19,7 @@ internal sealed class DiagnosticScheduler(DocumentStore store, IDiagnosticPublis
     private static readonly TimeSpan EditQuietPeriod = TimeSpan.FromMilliseconds(350);
     private static readonly TimeSpan PackageLockCheckPeriod = TimeSpan.FromSeconds(2);
 
+    private readonly IDiagnosticPublisher _publisher = publisher;
     private readonly ConcurrentDictionary<BackendProject, ProjectWorker> _workers = new();
     private readonly ConcurrentDictionary<BackendProject, bool> _unavailable = new();
     private volatile bool _stopped;
@@ -103,7 +104,7 @@ internal sealed class DiagnosticScheduler(DocumentStore store, IDiagnosticPublis
                         if (worker.UpdatePartialAnalysisMessage(run.PartialAnalysisMessage) && run.PartialAnalysisMessage is { } message)
                             publisher.ShowPartialAnalysis(message);
 
-                        publisher.Publish(context with { Targets = synchronized }, run);
+                        worker.Publish(context with { Targets = synchronized }, run);
                     }
 
                     if (unavailable.Length > 0)
@@ -184,6 +185,7 @@ internal sealed class DiagnosticScheduler(DocumentStore store, IDiagnosticPublis
         private bool _stopped;
         private int _consecutiveFailures;
         private string? _partialAnalysisMessage;
+        private DocumentUri? _projectDiagnosticDocument;
         private Timer? _packageLockTimer;
         private int _packageLockCheckRunning;
         private long _revision;
@@ -218,7 +220,37 @@ internal sealed class DiagnosticScheduler(DocumentStore store, IDiagnosticPublis
                 _revision++;
                 _packageLockTimer?.Dispose();
                 _packageLockTimer = null;
+                ClearProjectDiagnostics();
             }
+        }
+
+        /// <summary>
+        /// Publishes the manifest alongside the eligible sources and clears its
+        /// previous diagnostics on recovery or a changed manifest identity.
+        /// Serialized with Stop so a drained project cannot leave stale marks.
+        /// </summary>
+        public void Publish(DiagnosticRunContext context, BackendDiagnosticRun run)
+        {
+            lock (_lock)
+            {
+                if (_stopped || owner._stopped)
+                    return;
+
+                if (_projectDiagnosticDocument != run.ProjectDiagnosticDocument)
+                    ClearProjectDiagnostics();
+
+                _projectDiagnosticDocument = run.ProjectDiagnosticDocument;
+                owner._publisher.Publish(context, run);
+            }
+        }
+
+        private void ClearProjectDiagnostics()
+        {
+            if (_projectDiagnosticDocument is not { } document)
+                return;
+
+            _projectDiagnosticDocument = null;
+            owner._publisher.PublishEmpty(document);
         }
 
         /// <summary>

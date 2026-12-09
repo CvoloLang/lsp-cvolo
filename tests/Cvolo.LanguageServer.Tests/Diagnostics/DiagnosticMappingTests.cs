@@ -13,6 +13,38 @@ public class DiagnosticMappingTests
     private static readonly DocumentUri Main = DocumentUri.Create(Path.Combine(Path.GetTempPath(), "map-main.cvl"));
     private static readonly DocumentUri Other = DocumentUri.Create(Path.Combine(Path.GetTempPath(), "map-other.cvl"));
 
+    /// <summary>
+    /// Project-level errors are published once to the saved manifest, not
+    /// copied onto the first token of every open source.
+    /// </summary>
+    [Fact]
+    public void ProjectDiagnostic_IsPublishedSeparatelyFromOpenSources()
+    {
+        var manifest = DocumentUri.Create(Path.Combine(Path.GetTempPath(), "map.cvlproj"));
+        var diagnostic = Diag(BackendDiagnosticSeverity.Error) with
+        {
+            Code = "CVLP3024",
+            Location = new BackendDiagnosticLocation(manifest, new TextSpan(1, 7), null),
+        };
+        var run = new BackendDiagnosticRun(
+            new Dictionary<DocumentUri, string>
+            {
+                [Main] = "using System;",
+                [Other] = "int Lib() { return 0; }",
+                [manifest] = "<Project />",
+            },
+            [diagnostic]) { ProjectDiagnosticDocument = manifest };
+
+        var payloads = new DiagnosticPublisher(new RecordingLspLogger(), new DiagnosticSink()).BuildPayloads(Context(Main, Other), run);
+
+        Assert.Equal(3, payloads.Count);
+        Assert.Empty(payloads.Single(p => p.Uri == new Uri(Main.LocalPath)).Diagnostics);
+        Assert.Empty(payloads.Single(p => p.Uri == new Uri(Other.LocalPath)).Diagnostics);
+        var projectPayload = payloads.Single(p => p.Uri == new Uri(manifest.LocalPath));
+        Assert.Equal("CVLP3024", Assert.Single(projectPayload.Diagnostics).Code);
+        Assert.Null(projectPayload.Version);
+    }
+
     [Fact]
     public void Severities_MapToLspValues()
     {

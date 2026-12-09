@@ -383,7 +383,7 @@ internal sealed partial class CvoloLanguageBackend(
     {
         var session = (CvoloProjectSession)project;
         var published = session.CapturePublished();
-        return new ToolingBackendSnapshot(published.Snapshot, published.Generation);
+        return new ToolingBackendSnapshot(published.Snapshot, published.Generation, projectRoot: session.IsPackageSource ? null : published.Project.ProjectPath);
     }
 
     public bool IsDocumentSynchronized(BackendSnapshot snapshot, BackendDocumentHandle handle, string text)
@@ -637,21 +637,6 @@ internal sealed partial class CvoloLanguageBackend(
             DocumentUri documentUri = ToDocumentUri(document.FilePath);
             texts[documentUri] = document.Text.ToString();
 
-#if CVOLO_PARTIAL_PACKAGE_ANALYSIS
-            // Package failures belong to this immutable generation, not to a
-            // source token. Publish them together with the ordinary diagnostics
-            // so subsequent edits cannot accidentally clear the project error.
-            foreach (ToolingPackageFailure failure in toolingSnapshot.PackageFailures)
-            {
-                diagnostics.Add(new BackendDiagnostic(
-                    BackendDiagnosticSeverity.Error,
-                    failure.Code ?? "package-dependency",
-                    $"Partial semantic analysis: {failure.Message}",
-                    new BackendDiagnosticLocation(documentUri, new CoreTextSpan(0, 0), null),
-                    []));
-            }
-#endif
-
             foreach (Diagnostic diagnostic in document.GetDiagnostics())
             {
                 if (!TryMapLocation(toolingSnapshot, diagnostic.Location, texts, out BackendDiagnosticLocation? location))
@@ -689,10 +674,28 @@ internal sealed partial class CvoloLanguageBackend(
 #if CVOLO_PARTIAL_PACKAGE_ANALYSIS
         if (toolingSnapshot.IsPartial)
         {
+            DocumentUri? manifestUri = null;
+            var projectRoot = ((ToolingBackendSnapshot)snapshot).ProjectRoot;
+            if (projectRoot is not null && PackageDiagnosticLocation.TryRead(projectRoot, out var manifest))
+            {
+                manifestUri = manifest.Uri;
+                texts[manifest.Uri] = manifest.Text;
+                foreach (ToolingPackageFailure failure in toolingSnapshot.PackageFailures)
+                {
+                    diagnostics.Add(new BackendDiagnostic(
+                        BackendDiagnosticSeverity.Error,
+                        failure.Code ?? "package-dependency",
+                        $"Partial semantic analysis: {failure.Message}",
+                        new BackendDiagnosticLocation(manifest.Uri, manifest.FindPackage(failure.PackageId), null),
+                        []));
+                }
+            }
+
             var reasons = toolingSnapshot.PackageFailures.Select(failure => failure.Message);
             return run with
             {
-                PartialAnalysisMessage = "Cvolo project is using partial semantic analysis. Some packages are unavailable. See Problems for details. "
+                ProjectDiagnosticDocument = manifestUri,
+                PartialAnalysisMessage = "Cvolo project is using partial semantic analysis. Some packages are unavailable. "
                     + string.Join(" ", reasons),
             };
         }
@@ -1535,9 +1538,11 @@ internal sealed class CvoloDocumentHandle(DocumentId documentId, string? filePat
     public string? FilePath { get; } = filePath;
 }
 
-internal sealed class ToolingBackendSnapshot(ProjectSnapshot snapshot, long generation, CvoloProject? advancedProject = null, SourceText? restoredBaseline = null, (string Path, string Text)? editorOverlay = null, bool clearsEditorOverlay = false, IReadOnlyDictionary<DocumentId, SourceText>? closedBaselines = null, string? packageLockFingerprint = null) : BackendSnapshot
+internal sealed class ToolingBackendSnapshot(ProjectSnapshot snapshot, long generation, CvoloProject? advancedProject = null, SourceText? restoredBaseline = null, (string Path, string Text)? editorOverlay = null, bool clearsEditorOverlay = false, IReadOnlyDictionary<DocumentId, SourceText>? closedBaselines = null, string? packageLockFingerprint = null, string? projectRoot = null) : BackendSnapshot
 {
     public ProjectSnapshot Snapshot { get; } = snapshot;
+
+    public string? ProjectRoot { get; } = projectRoot;
 
     public long Generation { get; } = generation;
 

@@ -74,6 +74,12 @@ internal sealed class DiagnosticPublisher(ILspLogger logger, DiagnosticSink sink
                 list?.ToArray() ?? Array.Empty<DiagnosticPayload>()));
         }
 
+        if (run.ProjectDiagnosticDocument is { } projectDocument)
+        {
+            byDocument.TryGetValue(projectDocument, out var projectDiagnostics);
+            payloads.Add(new PublishDiagnosticsPayload(ToUri(projectDocument), null, projectDiagnostics?.ToArray() ?? []));
+        }
+
         return payloads;
     }
 

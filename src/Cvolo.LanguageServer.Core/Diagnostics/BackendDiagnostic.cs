@@ -45,4 +45,10 @@ internal sealed record BackendDiagnosticRun(
     /// Null indicates no known package-related degradation.
     /// </summary>
     public string? PartialAnalysisMessage { get; init; }
+
+    /// <summary>
+    /// Saved project manifest receiving project-level diagnostics independently
+    /// of the open source documents. Null when no manifest can be attributed.
+    /// </summary>
+    public DocumentUri? ProjectDiagnosticDocument { get; init; }
 }
