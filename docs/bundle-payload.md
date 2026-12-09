@@ -169,3 +169,32 @@ sidecar count or the total published file count is not exactly 5, 5 and 11.
 The release smoke independently creates an Ed25519-signed source-only `.cvlib` using the pinned Tooling. The extracted server must restore it, extract both Sector 5 sources and resolve a Definition into the package. Its native extraction directory is isolated and the extracted libsodium files are checked against the pinned NuGet asset for that RID. The fixture producer's dependencies are never copied into the release bundle. This requires the .NET SDK on the smoke-test host, not on the end user's machine.
 
 The test-only release candidate workflow also enables `-MeasureEditorChurn`. It checks repeated open/edit/close of one project and opening distinct project roots in the same archived server, reporting working set and private bytes after each batch. These observational measurements do not impose an arbitrary memory limit or force garbage collection.
+
+## Release parity with the extension
+
+Two candidate workflows exercise different inputs and must not be treated as
+interchangeable release evidence.
+
+- The LanguageServer `release-candidate.yml` uses the immutable published
+  Tooling selected by `tooling.version`. It verifies the actual archived
+  executable on all five RIDs, including the isolated extraction and hash
+  verification of libsodium, signed package restore and source navigation.
+- The extension's `candidate-vsix.yml` uses a specific compiler source commit
+  and enables the development-only partial-package-analysis bridge. It verifies
+  compatible and obsolete packages, partial navigation, explicit cache retry
+  and automatic recovery after atomic lock replacement in an installed VSIX.
+  It does not establish those features against the published Tooling pin.
+
+For the December 2026 release-parity candidate, the published Tooling pin is
+`0.0.21.2`, whereas the extension candidate exercises the newer package API
+from compiler commit `510bc1a70113516f2070fa9da067b42933a80278`. The published
+Tooling does not yet expose the partial-analysis API. Both workflows passing
+therefore verifies native packaging and development integration separately,
+not a releasable combination of the two.
+
+Before releasing the partial-analysis changes, publish and verify a new Tooling
+bundle containing the required API, update the immutable Tooling pin, enable
+the API in normal release builds, and repeat the archive and installed-VSIX
+acceptance checks with that same published Tooling and LSP identity.
+The existing published LSP `0.1.0-alpha.13` and extension `0.1.3` identities
+are already consumed; neither release may be replaced with candidate bytes.
