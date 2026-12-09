@@ -163,3 +163,7 @@ expected filenames rather than from a directory glob, and the job additionally
 extracts each archive's `bundle-manifest.json` and verifies it against its sidecar
 before the release is created. The `release` job fails if the archive count, the
 sidecar count or the total published file count is not exactly 5, 5 and 11.
+
+## Signed package smoke
+
+The release smoke independently creates an Ed25519-signed source-only `.cvlib` using the pinned Tooling. The extracted server must restore it, extract both Sector 5 sources and resolve a Definition into the package. Its native extraction directory is isolated and the extracted libsodium files are checked against the pinned NuGet asset for that RID. The fixture producer's dependencies are never copied into the release bundle. This requires the .NET SDK on the smoke-test host, not on the end user's machine.

@@ -1,0 +1,208 @@
+name: Release candidate assets
+
+on:
+  push:
+    branches:
+      - fix/release-parity
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+            archive_ext: zip
+          - os: ubuntu-latest
+            rid: linux-x64
+            archive_ext: tar.gz
+          - os: ubuntu-24.04-arm
+            rid: linux-arm64
+            archive_ext: tar.gz
+          - os: macos-15-intel
+            rid: osx-x64
+            archive_ext: tar.gz
+          - os: macos-14
+            rid: osx-arm64
+            archive_ext: tar.gz
+
+    runs-on: ${{ matrix.os }}
+    env:
+      ContinuousIntegrationBuild: true
+      RID: ${{ matrix.rid }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Resolve candidate identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' Directory.Build.props | head -n 1)"
+          test -n "$version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Fetch pinned Tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            pwsh -NoProfile -File build/fetch-tooling.ps1
+          else
+            bash build/fetch-tooling.sh
+          fi
+
+      - name: Restore server for this RID
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A RID-specific single-file publish resolves a different package graph
+          # from the portable build: with PublishSingleFile set, the SDK adds
+          # Microsoft.NET.ILLink.Tasks. The committed lock files describe the
+          # portable build, so restoring this graph in locked mode fails with
+          # NU1004.
+          #
+          # This leg therefore restores unlocked, with the exact package versions
+          # taken from the project files. The lock files in the working tree are
+          # rewritten to match the RID graph. That is deliberate and harmless: the
+          # runner is ephemeral, nothing is committed back, and the committed
+          # portable lock files are what ordinary CI verifies in locked mode.
+          #
+          # An earlier attempt redirected the lock file with NuGetLockFilePath and
+          # asserted it existed. Restore ignores that property, so no file was
+          # written and the assertion failed every leg. Release determinism does
+          # not rest on this lock file at all: it rests on the pinned and
+          # SHA256-verified Tooling payload, the exact package versions in the
+          # project files, the commit recorded in the binary, and the packaging
+          # step, which re-hashes all 55 payload files and refuses a tree that is
+          # not exactly the entrypoint plus the pinned bundle.
+          dotnet restore src/Cvolo.LanguageServer/Cvolo.LanguageServer.csproj \
+            -r "$RID" \
+            -p:ContinuousIntegrationBuild=false
+
+      # Deterministic staging: one directory owned by this matrix leg, recreated
+      # immediately before publishing into it. A release never reads a binary out of
+      # src/**/bin/** or a previous artifacts tree - a stale single-file host left in a
+      # RID-specific bin subdirectory would otherwise be packaged under a tag it was
+      # never built from.
+      - name: Prepare publish staging directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          publish_dir="artifacts/release/publish/$RID"
+          rm -rf "$publish_dir"
+          mkdir -p "$publish_dir"
+          echo "PUBLISH_DIR=$publish_dir" >> "$GITHUB_ENV"
+          echo "Staging directory prepared: $publish_dir"
+
+      - name: Publish self-contained server
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d "$PUBLISH_DIR"
+
+          dotnet publish src/Cvolo.LanguageServer/Cvolo.LanguageServer.csproj \
+            -c Release \
+            -r "$RID" \
+            --self-contained true \
+            --no-restore \
+            -p:PublishSingleFile=true \
+            -p:PublishTrimmed=false \
+            -p:PublishAot=false \
+            -p:DebugType=None \
+            -p:DebugSymbols=false \
+            -p:ContinuousIntegrationBuild=true \
+            -p:Version="$VERSION" \
+            -p:LanguageServerCommit="$COMMIT" \
+            -o "$PUBLISH_DIR"
+
+      - name: Validate publish output and smoke --version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            exe="$PUBLISH_DIR/cvolo-language-server.exe"
+          else
+            exe="$PUBLISH_DIR/cvolo-language-server"
+            chmod +x "$exe"
+          fi
+
+          test -f "$exe"
+          "$exe" --version
+          "$exe" --version --json
+
+          tooling_version="$(sed -n 's:.*<CvoloToolingVersion>\(.*\)</CvoloToolingVersion>.*:\1:p' artifacts/tooling-dir.props)"
+          tooling_commit="$(sed -n 's:.*<ToolingCommit>\(.*\)</ToolingCommit>.*:\1:p' artifacts/tooling-dir.props)"
+          test -n "$tooling_version"
+          test -n "$tooling_commit"
+          tooling_dir="artifacts/tooling/$tooling_version"
+          test -d "$tooling_dir"
+          missing=0
+          while IFS= read -r -d '' tooling_file; do
+            relative="${tooling_file#"$tooling_dir"/}"
+            if [ ! -f "$PUBLISH_DIR/$relative" ]; then
+              echo "Missing tooling payload file in publish output: $relative" >&2
+              missing=$((missing + 1))
+            fi
+          done < <(find "$tooling_dir" -type f -print0)
+          if [ "$missing" -ne 0 ]; then
+            echo "Publish output is missing $missing tooling payload file(s)." >&2
+            exit 1
+          fi
+          echo "Verified complete tooling payload for $tooling_version@$tooling_commit in publish output."
+
+      - name: Create producer bundle manifest
+        shell: pwsh
+        run: |
+          ./build/release/new-bundle-manifest.ps1 `
+            -PublishDir "$env:PUBLISH_DIR" `
+            -Rid "${{ matrix.rid }}" `
+            -ToolingDir "artifacts/tooling/$(Select-Xml -Path artifacts/tooling-dir.props -XPath '/Project/PropertyGroup/CvoloToolingVersion' | ForEach-Object { $_.Node.InnerText })" `
+            -ExpectedLanguageServerVersion "$env:VERSION" `
+            -ExpectedLanguageServerCommit "$env:COMMIT" `
+            -ExpectedToolingVersion "$(Select-Xml -Path artifacts/tooling-dir.props -XPath '/Project/PropertyGroup/CvoloToolingVersion' | ForEach-Object { $_.Node.InnerText })" `
+            -ExpectedToolingCommit "$(Select-Xml -Path artifacts/tooling-dir.props -XPath '/Project/PropertyGroup/ToolingCommit' | ForEach-Object { $_.Node.InnerText })" `
+            -ExpectedCompilerCompatibilityLine "$(Select-Xml -Path artifacts/tooling-dir.props -XPath '/Project/PropertyGroup/CompilerCompatLine' | ForEach-Object { $_.Node.InnerText })" `
+            -OutputPath "$env:PUBLISH_DIR/../bundle-manifest.json"
+
+      - name: Package asset
+        shell: pwsh
+        run: |
+          $toolingVersion = (Select-Xml -Path artifacts/tooling-dir.props -XPath '/Project/PropertyGroup/CvoloToolingVersion').Node.InnerText
+          ./build/release/pack-release-asset.ps1 `
+            -PublishDir "$env:PUBLISH_DIR" `
+            -ManifestPath "$env:PUBLISH_DIR/../bundle-manifest.json" `
+            -Rid "${{ matrix.rid }}" `
+            -ToolingDir "artifacts/tooling/$toolingVersion" `
+            -Version "$env:VERSION" `
+            -ArchiveExtension "${{ matrix.archive_ext }}" `
+            -OutputDir "artifacts/release/out"
+
+      - name: Smoke packaged release asset
+        shell: pwsh
+        run: |
+          $toolingVersion = (Select-Xml -Path artifacts/tooling-dir.props -XPath '/Project/PropertyGroup/CvoloToolingVersion').Node.InnerText
+          ./build/release/test-release-asset.ps1 `
+            -ArchivePath "artifacts/release/out/cvolo-language-server-$env:VERSION-${{ matrix.rid }}.${{ matrix.archive_ext }}" `
+            -Rid "${{ matrix.rid }}" `
+            -ToolingDir "artifacts/tooling/$toolingVersion" `
+            -ExpectedServerVersion "$env:VERSION" `
+            -ExpectedLanguageServerCommit "$env:COMMIT" `
+            -ExpectedToolingVersion "$toolingVersion" `
+            -ExpectedCompilerLine "$(Select-Xml -Path artifacts/tooling-dir.props -XPath '/Project/PropertyGroup/CompilerCompatLine' | ForEach-Object { $_.Node.InnerText })"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-candidate-${{ matrix.rid }}
+          path: artifacts/release/out/*
+          if-no-files-found: error
+          retention-days: 7
+

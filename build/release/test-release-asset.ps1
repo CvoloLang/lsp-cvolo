@@ -13,7 +13,8 @@
       3. 'cvolo-language-server --version --json' (machine, one object),
     plus the pinned tooling bundle's own manifest, which must name the same tooling
     version and compiler compatibility line. Finally the server is started over
-    stdio JSON-RPC and must produce compiler-backed diagnostics.
+    stdio JSON-RPC and must produce compiler-backed diagnostics and resolve
+    a definition in a signed external package.
 #>
 param(
     [Parameter(Mandatory = $true)][string]$ArchivePath,
@@ -131,6 +132,9 @@ $archive = (Resolve-Path -LiteralPath $ArchivePath).Path
 $stage = Join-Path ([IO.Path]::GetTempPath()) ("cvolo-ls-smoke-" + [guid]::NewGuid().ToString('N'))
 $workspace = Join-Path ([IO.Path]::GetTempPath()) ("cvolo-ls-workspace-" + [guid]::NewGuid().ToString('N'))
 
+$packageWorkspace = Join-Path ([IO.Path]::GetTempPath()) ("cvolo-ls-package-" + [guid]::NewGuid().ToString('N'))
+$nativeExtraction = Join-Path $packageWorkspace 'native-extraction'
+$packageCacheDirectory = $null
 $process = $null
 $logPath = $null
 $stderrTask = $null
@@ -254,10 +258,58 @@ try {
         try { $jsonOnly.Dispose() } catch { }
     }
 
+    # Produce a signed source-only fixture in a separate NuGet-resolved host.
+    $fixtureProject = Join-Path $PSScriptRoot 'package-fixture/PackageFixture.csproj'
+    $toolingPath = (Resolve-Path -LiteralPath $ToolingDir).Path
+    $feed = Join-Path $packageWorkspace 'feed'
+    $consumer = Join-Path $packageWorkspace 'consumer'
+    New-Item -ItemType Directory -Force -Path $feed, $consumer, $nativeExtraction | Out-Null
+    dotnet run --project $fixtureProject -c Release "-p:ToolingDir=$toolingPath" -p:ContinuousIntegrationBuild=false -- $feed
+    if ($LASTEXITCODE -ne 0) { throw "Signed package fixture generation failed: $LASTEXITCODE" }
+
+    $fixture = Get-Content -LiteralPath (Join-Path $feed 'fixture.json') -Raw | ConvertFrom-Json
+    if ($fixture.PackageId -notmatch '^CvoloParity\.[a-f0-9]{32}$' -or $fixture.Version -ne '1.0.0') {
+        throw 'Unexpected package fixture identity.'
+    }
+    $packageCacheDirectory = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)) ('.cvolo/pkg/' + $fixture.PackageId.ToLowerInvariant())
+    if (Test-Path -LiteralPath $packageCacheDirectory) {
+        $packageCacheDirectory = $null
+        throw 'Package fixture must not reuse an existing cache entry.'
+    }
+    $consumerProject = @"
+<Project Sdk="Cvolo.Sdk">
+  <PropertyGroup>
+    <PackageId>ParityConsumer</PackageId>
+    <Version>1.0.0</Version>
+    <LocalFeed>../feed</LocalFeed>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="$($fixture.PackageId)" Version="$($fixture.Version)" />
+  </ItemGroup>
+</Project>
+"@
+    $consumerText = @'
+using ParityPackage;
+
+int Main()
+{
+    return ParityPackage.PackageValue(41);
+}
+'@
+    $consumerPath = Join-Path $consumer 'Main.cvl'
+    [IO.File]::WriteAllText((Join-Path $consumer 'Consumer.cvlproj'), $consumerProject, [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($consumerPath, $consumerText, [Text.UTF8Encoding]::new($false))
+    $consumerUri = (ConvertTo-FileUri -Path $consumer).AbsoluteUri
+    $consumerDocUri = (ConvertTo-FileUri -Path $consumerPath).AbsoluteUri
+
     $logPath = $null
     $process = [Diagnostics.Process]::new()
     $process.StartInfo.FileName = $exe
     $process.StartInfo.Arguments = '--stdio --verbose'
+    $process.StartInfo.EnvironmentVariables['DOTNET_BUNDLE_EXTRACT_BASE_DIR'] = $nativeExtraction
+    $process.StartInfo.EnvironmentVariables.Remove('LD_LIBRARY_PATH')
+    $process.StartInfo.EnvironmentVariables.Remove('DYLD_LIBRARY_PATH')
+    $process.StartInfo.EnvironmentVariables.Remove('DYLD_FALLBACK_LIBRARY_PATH')
     $process.StartInfo.WorkingDirectory = $stage
     $process.StartInfo.UseShellExecute = $false
     $process.StartInfo.RedirectStandardInput = $true
@@ -291,7 +343,10 @@ try {
         method = 'initialize'
         params = [ordered]@{
             processId = $PID
-            workspaceFolders = @([ordered]@{ uri = $workspaceUriString; name = 'release-smoke' })
+            workspaceFolders = @(
+                [ordered]@{ uri = $workspaceUriString; name = 'release-smoke' },
+                [ordered]@{ uri = $consumerUri; name = 'signed-package-smoke' }
+            )
             capabilities = [ordered]@{}
         }
     })
@@ -313,6 +368,66 @@ try {
         param($frame)
         $frame.method -eq 'textDocument/publishDiagnostics' -and $frame.params.uri -eq $docUriString -and @($frame.params.diagnostics).Count -gt 0
     } | Out-Null
+
+    # Restore and navigation must work in the exact archived server without an
+    # external native search path. A lock file alone does not prove installation.
+    Send-JsonRpc $process ([ordered]@{
+        jsonrpc = '2.0'
+        method = 'textDocument/didOpen'
+        params = [ordered]@{ textDocument = [ordered]@{ uri = $consumerDocUri; languageId = 'cvolo'; version = 1; text = $consumerText } }
+    })
+    $packageDiagnostics = Wait-ForFrame -reader $stdoutReader -process $process -description 'signed package diagnostics' -TimeoutSeconds 60 -predicate {
+        param($frame)
+        $frame.method -eq 'textDocument/publishDiagnostics' -and $frame.params.uri -eq $consumerDocUri
+    }
+    if (@($packageDiagnostics.params.diagnostics | Where-Object { $_.severity -eq 1 }).Count -gt 0) {
+        throw "Signed package consumer reported errors: $($packageDiagnostics.params.diagnostics | ConvertTo-Json -Depth 10 -Compress)"
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $consumer 'cvolo.lock.json') -PathType Leaf)) {
+        throw 'Package restore did not create its lock file.'
+    }
+    $cacheVersion = Join-Path $packageCacheDirectory $fixture.Version
+    if (-not (Test-Path -LiteralPath (Join-Path $cacheVersion "$($fixture.PackageId).cvlib") -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $cacheVersion '.metadata.json') -PathType Leaf)) {
+        throw 'Signed package was not installed into the cache.'
+    }
+    $build = Join-Path $consumer '.cvolo/build'
+    $api = @(Get-ChildItem -LiteralPath $build -Recurse -File -Filter 'Api.cvl' | Where-Object { $_.Directory.Name -eq 'source' })
+    $support = @(Get-ChildItem -LiteralPath $build -Recurse -File -Filter 'Support.cvl' | Where-Object { $_.Directory.Name -eq 'source' })
+    if ($api.Count -ne 1 -or $support.Count -ne 1) { throw 'Expected both extracted Sector 5 sources.' }
+
+    Send-JsonRpc $process ([ordered]@{
+        jsonrpc = '2.0'
+        id = 3
+        method = 'textDocument/definition'
+        params = [ordered]@{
+            textDocument = [ordered]@{ uri = $consumerDocUri }
+            position = [ordered]@{ line = 4; character = 27 }
+        }
+    })
+    $definition = Wait-ForFrame -reader $stdoutReader -process $process -description 'package definition response' -predicate { param($frame) $frame.id -eq 3 }
+    $apiUri = (ConvertTo-FileUri -Path $api[0].FullName).AbsoluteUri
+    if ($definition.error -or @($definition.result | Where-Object { $_.uri -eq $apiUri }).Count -eq 0) {
+        throw "Package definition did not resolve to $apiUri : $($definition | ConvertTo-Json -Depth 10 -Compress)"
+    }
+
+    # Verify the embedded library against the fixture producer's independent
+    # NuGet asset, including on hosts with a system libsodium present.
+    $referenceDir = Join-Path (Split-Path -Parent $fixtureProject) "bin/Release/net10.0/runtimes/$Rid/native"
+    $referenceNative = @(Get-ChildItem -LiteralPath $referenceDir -File | Where-Object { $_.Name -like 'libsodium*' })
+    if ($referenceNative.Count -eq 0) { throw "NuGet fixture has no native libsodium for $Rid." }
+    foreach ($reference in $referenceNative) {
+        $expectedHash = Get-BundleFileSha256 -Path $reference.FullName
+        $matches = @(Get-ChildItem -LiteralPath $nativeExtraction -Recurse -File -Filter $reference.Name)
+        if ($matches.Count -eq 0) { throw "Archived server did not extract $($reference.Name)." }
+        foreach ($native in $matches) {
+            if ((Get-BundleFileSha256 -Path $native.FullName) -ne $expectedHash) {
+                throw "Extracted $($reference.Name) does not match the pinned NuGet native asset."
+            }
+        }
+        Write-Host "[package-smoke] $Rid $($reference.Name) SHA-256=$expectedHash"
+    }
+    Write-Host '[package-smoke] signed package restore, source extraction and definition passed'
 
     Send-JsonRpc $process ([ordered]@{ jsonrpc = '2.0'; id = 2; method = 'shutdown'; params = $null })
     Wait-ForFrame -reader $stdoutReader -process $process -description 'shutdown response' -predicate { param($frame) $frame.id -eq 2 } | Out-Null
@@ -348,4 +463,8 @@ finally {
     }
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $workspace -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $packageWorkspace -Recurse -Force -ErrorAction SilentlyContinue
+    if ($packageCacheDirectory) {
+        Remove-Item -LiteralPath $packageCacheDirectory -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
