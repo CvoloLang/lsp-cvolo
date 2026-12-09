@@ -53,6 +53,11 @@ internal sealed class AnchoredLensHandler(
             return Unavailable("The anchored lens is no longer available.");
         }
 
+        if (!await Store.WaitForInputsAsync(RequestBarrier.Timeout, cancellationToken).ConfigureAwait(false))
+        {
+            return Unavailable("The action could not be resolved before pending document changes were applied.");
+        }
+
         if (!Store.IsCurrent(record.Context))
         {
             return Unavailable("The declaration changed after the lens was shown.");
@@ -81,7 +86,7 @@ internal sealed class AnchoredLensHandler(
     }
 
     [JsonRpcMethod("cvolo/validateAnchoredAction.v3", UseSingleObjectParameterDeserialization = true)]
-    public AnchoredValidationResultV3 Validate(AnchoredActionValidationV3? parameters, CancellationToken cancellationToken)
+    public async Task<AnchoredValidationResultV3> Validate(AnchoredActionValidationV3? parameters, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -94,6 +99,12 @@ internal sealed class AnchoredLensHandler(
         if (!registry.TryConsume(parameters.ActionToken, out AnchoredActionRecord record) || !record.IsAction)
         {
             return new AnchoredValidationResultV3(false, "The action is no longer available.");
+        }
+
+        // A single-use action stays consumed even if admission times out.
+        if (!await Store.WaitForInputsAsync(RequestBarrier.Timeout, cancellationToken).ConfigureAwait(false))
+        {
+            return new AnchoredValidationResultV3(false, "Pending document changes could not be applied in time.");
         }
 
         bool current = Store.IsCurrent(record.Context);

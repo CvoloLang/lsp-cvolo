@@ -2,6 +2,7 @@ using Cvolo.LanguageServer.Core;
 using Cvolo.LanguageServer.Core.Backend;
 using Cvolo.LanguageServer.Core.Diagnostics;
 using Cvolo.LanguageServer.Core.Documents;
+using Cvolo.LanguageServer.Core.Scheduling;
 using Cvolo.LanguageServer.Protocol;
 using Cvolo.LanguageServer.Tests.TestSupport;
 using Microsoft.VisualStudio.LanguageServer.Protocol;
@@ -141,6 +142,75 @@ public class AnchoredLensBridgeTests : IDisposable
             .WithTimeout("stale executeCommand");
 
         Assert.Equal("Unavailable", result.Kind);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnchoredAction_WaitsForPendingChangeBeforeCheckingFreshness(bool validate)
+    {
+        await StartAsync();
+        await OpenAsync();
+        _backend.CannedSymbol = new BackendSymbolInfo(
+            new FakeSymbolHandle(), new TextSpan(0, 4), "main", BackendSymbolKind.Function, "main");
+        _backend.CannedCodeLenses = [References(4, 4, "1 reference")];
+        JObject lensRequest = await MintLensRequestAsync();
+
+        string? actionToken = null;
+        if (validate)
+        {
+            var resolved = await _session.Client.ExecuteAnchoredLensAsync(lensRequest).WithTimeout("resolve");
+            Assert.Equal("ShowReferences", resolved.Kind);
+            Assert.False(string.IsNullOrEmpty(resolved.ActionToken));
+            actionToken = resolved.ActionToken;
+        }
+
+        var barrier = new ObservedInputBarrier(Assert.IsAssignableFrom<IInputBarrier>(_store.InputBarrier));
+        _store.InputBarrier = barrier;
+        var updateEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseUpdate = new ManualResetEventSlim(false);
+        _backend.BeforeDocumentUpdate = () =>
+        {
+            updateEntered.TrySetResult();
+            if (!releaseUpdate.Wait(TimeSpan.FromSeconds(10)))
+                throw new TimeoutException("Anchored action did not enter the input barrier.");
+        };
+
+        Task<AnchoredActionResultV3>? execution = null;
+        Task<AnchoredValidationResultV3>? validation = null;
+        try
+        {
+            await _session.Client.NotifyDidChangeAsync(Uri, 2, new TextDocumentContentChangeEvent { Text = "int main() { return 1; }\n" }).WithTimeout("didChange");
+            await updateEntered.Task.WithTimeout("pending didChange");
+
+            if (validate)
+                validation = _session.Client.ValidateAnchoredActionAsync(actionToken!);
+            else
+                execution = _session.Client.ExecuteAnchoredLensAsync(lensRequest);
+
+            await barrier.Entered.WithTimeout("anchored action input barrier");
+            Assert.False((validation as Task ?? execution!).IsCompleted);
+        }
+        finally
+        {
+            releaseUpdate.Set();
+            _backend.BeforeDocumentUpdate = null;
+        }
+
+        if (validate)
+        {
+            var result = await validation!.WithTimeout("stale validation");
+            Assert.False(result.Valid);
+            var replay = await _session.Client.ValidateAnchoredActionAsync(actionToken!).WithTimeout("replay");
+            Assert.False(replay.Valid);
+            Assert.Equal("The action is no longer available.", replay.Reason);
+        }
+        else
+        {
+            var result = await execution!.WithTimeout("stale executeCommand");
+            Assert.Equal("Unavailable", result.Kind);
+            Assert.Null(result.ActionToken);
+        }
     }
 
     [Fact]
