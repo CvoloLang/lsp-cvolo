@@ -589,6 +589,16 @@ public class DocumentStoreTests
         Assert.False(store.IsCurrent(before));
         Assert.True(store.IsCurrent(other));
         Assert.Equal("unsaved", Assert.IsType<FakeSnapshot>(after.CurrentProjectSnapshot).Text);
+
+        // A retry needs no filesystem event and stays scoped to the open project.
+        Assert.Null(store.RetryPackageAnalysis(second));
+        Assert.Same(before.Project, store.RetryPackageAnalysis(first));
+        Assert.False(store.IsCurrent(after));
+        Assert.True(store.IsCurrent(other));
+        Assert.True(store.TryCapture(first, out var retried));
+        Assert.Equal("unsaved", Assert.IsType<FakeSnapshot>(retried.CurrentProjectSnapshot).Text);
+        Assert.Equal(before.Document.SessionId, retried.Document.SessionId);
+        Assert.Equal(2, retried.Document.Version.Value);
     }
 
     private sealed class FakeBackend : ILanguageBackend
@@ -610,9 +620,14 @@ public class DocumentStoreTests
 
         public DocumentUri RecoverableLock { get; set; }
 
+        public bool CanRetryPackageAnalysis(BackendProject project)
+        {
+            return ReferenceEquals(project, RecoverableProject);
+        }
+
         public bool CanRecoverPackageLock(BackendProject project, DocumentUri lockFile)
         {
-            return ReferenceEquals(project, RecoverableProject) && lockFile == RecoverableLock;
+            return CanRetryPackageAnalysis(project) && lockFile == RecoverableLock;
         }
 
         public BackendSnapshot StagePackageLockRecovery(BackendProject project, BackendSnapshot baseline, IReadOnlyList<BackendDocumentHandle> openDocuments)

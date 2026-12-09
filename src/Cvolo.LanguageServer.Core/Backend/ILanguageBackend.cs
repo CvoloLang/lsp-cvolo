@@ -130,6 +130,15 @@ internal interface ILanguageBackend
         => baseline;
 
     /// <summary>
+    /// Whether the project supports retrying an incomplete package graph.
+    /// Must not read files or mutate the project.
+    /// </summary>
+    bool CanRetryPackageAnalysis(BackendProject project)
+    {
+        return false;
+    }
+
+    /// <summary>
     /// Matches a changed package lock to a project eligible for dependency recovery.
     /// Must not read files or mutate the project.
     /// </summary>

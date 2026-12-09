@@ -513,29 +513,53 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
         var recovered = new List<BackendProject>();
         foreach (BackendProject project in projects)
         {
-            for (int attempt = 0; attempt < ClosedRefreshAttempts; attempt++)
-            {
-                if (!backend.CanRecoverPackageLock(project, lockFile))
-                    break;
-
-                var refresh = PrepareClosedDocumentRefresh(project, recoverPackageLock: true);
-                if (refresh is null)
-                    break;
-
-                using (new PublicationGateScope(_publicationGate, _metrics))
-                {
-                    if (!TryCommitClosedDocumentRefresh(project, refresh, out _))
-                        continue;
-
-                    if (!backend.IsCurrentSnapshot(project, refresh.Baseline))
-                        recovered.Add(project);
-
-                    break;
-                }
-            }
+            if (TryRecoverPackageAnalysis(project, lockFile))
+                recovered.Add(project);
         }
 
         return recovered;
+    }
+
+    /// <summary>
+    /// Retries the partial graph of an open document even if the lock has not
+    /// changed. This is an explicit operation, not part of ordinary text edits.
+    /// </summary>
+    public BackendProject? RetryPackageAnalysis(DocumentUri document)
+    {
+        if (!TryGetProject(document, out var project))
+            return null;
+
+        return TryRecoverPackageAnalysis(project, null) ? project : null;
+    }
+
+    /// <summary>
+    /// Both explicit retries and lock notifications use the same staged
+    /// recovery transaction, including the generation and membership checks.
+    /// </summary>
+    private bool TryRecoverPackageAnalysis(BackendProject project, DocumentUri? lockFile)
+    {
+        for (int attempt = 0; attempt < ClosedRefreshAttempts; attempt++)
+        {
+            bool eligible = lockFile is { } changedLock
+                ? backend.CanRecoverPackageLock(project, changedLock)
+                : backend.CanRetryPackageAnalysis(project);
+            if (!eligible)
+                return false;
+
+            var refresh = PrepareClosedDocumentRefresh(project, recoverPackageLock: true);
+            if (refresh is null)
+                return false;
+
+            using (new PublicationGateScope(_publicationGate, _metrics))
+            {
+                if (!TryCommitClosedDocumentRefresh(project, refresh, out _))
+                    continue;
+
+                return !backend.IsCurrentSnapshot(project, refresh.Baseline);
+            }
+        }
+
+        return false;
     }
 
     /// <summary>Returns the backend project hosting an open document.</summary>

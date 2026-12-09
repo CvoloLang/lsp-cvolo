@@ -140,7 +140,12 @@ internal sealed class LanguageServer(
             _diagnostics,
             () => Store,
             null,
-            () => Ingress?.Inputs));
+            () => Ingress?.Inputs,
+            onPackageAnalysisChanged: () =>
+            {
+                Refresh.RequestRefresh();
+                EditorIntelligenceRefresh.RequestRefresh();
+            }));
 
     /// <summary>
     /// Session-scoped, bounded store of completion-resolve entries guarding opaque data tokens.
@@ -414,6 +419,7 @@ internal sealed class LanguageServer(
                 Experimental = new
                 {
                     cvoloAnchoredLens = new AnchoredLensCapability(AnchoredLensHandler.SchemaVersion, ValidateAction: true),
+                    cvoloPackageAnalysisRetry = true,
                 },
             },
             new ServerInfo(ServerMetadata.ServerName, ServerMetadata.ServerVersion));

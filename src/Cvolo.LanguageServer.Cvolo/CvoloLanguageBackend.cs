@@ -408,18 +408,24 @@ internal sealed partial class CvoloLanguageBackend(
         }
     }
 
-    public bool CanRecoverPackageLock(BackendProject project, DocumentUri lockFile)
+    public bool CanRetryPackageAnalysis(BackendProject project)
     {
 #if CVOLO_PARTIAL_PACKAGE_ANALYSIS
         var session = (CvoloProjectSession)project;
-        if (session.IsPackageSource || !session.Current.IsPartial)
-            return false;
-
-        string root = session.Project.ProjectPath;
-        return DocumentUriPathComparer.Instance.Equals(lockFile, DocumentUri.Create(Path.Combine(root, "cvolo.lock.json")));
+        return !session.IsPackageSource && session.Current.IsPartial;
 #else
         return false;
 #endif
+    }
+
+    public bool CanRecoverPackageLock(BackendProject project, DocumentUri lockFile)
+    {
+        if (!CanRetryPackageAnalysis(project))
+            return false;
+
+        var session = (CvoloProjectSession)project;
+        string root = session.Project.ProjectPath;
+        return DocumentUriPathComparer.Instance.Equals(lockFile, DocumentUri.Create(Path.Combine(root, "cvolo.lock.json")));
     }
 
     public BackendSnapshot StagePackageLockRecovery(BackendProject project, BackendSnapshot baseline, IReadOnlyList<BackendDocumentHandle> openDocuments)

@@ -29,7 +29,8 @@ internal sealed class TextDocumentSyncHandler(
     DiagnosticSink diagnostics,
     Func<DocumentStore> storeAccessor,
     Action? onProjectChanged = null,
-    Func<OrderedInputQueue?>? inputQueueAccessor = null) : IDisposable
+    Func<OrderedInputQueue?>? inputQueueAccessor = null,
+    Action? onPackageAnalysisChanged = null) : IDisposable
 {
     private const string CvoloLanguageId = "cvolo";
 
@@ -120,9 +121,30 @@ internal sealed class TextDocumentSyncHandler(
         }
 
         if (recovered.Count > 0)
-            onProjectChanged?.Invoke();
+            onPackageAnalysisChanged?.Invoke();
 
         return InputDisposition.Applied;
+    }
+
+    /// <summary>
+    /// Explicitly rechecks an open partial project after package installation,
+    /// even when the package lock did not change.
+    /// </summary>
+    [JsonRpcMethod("cvolo/retryPackageAnalysis", UseSingleObjectParameterDeserialization = true)]
+    public void RetryPackageAnalysis(TextDocumentIdentifier? document)
+    {
+        DispatchInput(IngressScope.Current, () =>
+        {
+            if (!TryCreateDocumentUri(document?.Uri, out DocumentUri uri) || !IsCvoloDocument(uri))
+                return InputDisposition.Rejected;
+
+            if (Store.RetryPackageAnalysis(uri) is not { } project)
+                return InputDisposition.Rejected;
+
+            Scheduler.Schedule(project);
+            onPackageAnalysisChanged?.Invoke();
+            return InputDisposition.Applied;
+        });
     }
 
     /// <summary>
