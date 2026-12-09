@@ -109,7 +109,7 @@ internal sealed class TextDocumentSyncHandler(
                 || !string.Equals(Path.GetFileName(uri.LocalPath), "cvolo.lock.json", StringComparison.Ordinal))
                 continue;
 
-            logger.Debug($"[package-lock] received {change.Type} for '{uri}'.");
+            logger.Debug($"[package-lock] received change for '{uri}'.");
             var refreshed = Store.RecoverPackageLock(uri);
             logger.Debug($"[package-lock] '{uri}' refreshed {refreshed.Count} project(s).");
             foreach (BackendProject project in refreshed)
