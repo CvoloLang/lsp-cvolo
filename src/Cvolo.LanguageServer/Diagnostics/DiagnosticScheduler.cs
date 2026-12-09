@@ -119,14 +119,17 @@ internal sealed class DiagnosticScheduler(DocumentStore store, IDiagnosticPublis
     }
 
     /// <summary>
-    /// A fallback for lost host watcher events. Runs off the ingress thread;
-    /// the store's staged commit rejects stale generations and closed overlays.
+    /// Whether a committed partial state needs a lock reconciliation timer.
     /// </summary>
     private bool CanReconcile(BackendProject project)
     {
         return store.CanRetryPackageAnalysis(project);
     }
 
+    /// <summary>
+    /// A fallback for lost host watcher events. Runs off the ingress thread;
+    /// the store's staged commit rejects stale generations and closed overlays.
+    /// </summary>
     private void ReconcilePackageLock(BackendProject project, ProjectWorker worker)
     {
         try

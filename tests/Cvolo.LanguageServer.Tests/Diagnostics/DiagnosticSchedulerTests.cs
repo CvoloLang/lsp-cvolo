@@ -111,6 +111,45 @@ public class DiagnosticSchedulerTests
             harness.Publisher.PartialAnalysisMessages);
     }
 
+    /// <summary>
+    /// A changed lock must recover an idle partial project without any client
+    /// notification. An unchanged lock cannot start an analysis, and the
+    /// recovered generation must retain the open document's exact overlay.
+    /// </summary>
+    [Fact]
+    public async Task PartialAnalysis_ReconcilesMissedLockEventWithoutSourceEdit()
+    {
+        var harness = new Harness();
+        using var scheduler = harness.Scheduler;
+        harness.Backend.PartialPackageGraph = true;
+        harness.Backend.OnGetDiagnostics = (snapshot, targets) => EmptyRun(snapshot) with
+        {
+            PartialAnalysisMessage = ((FakeSnapshot)snapshot).Generation < 3 ? "Package is obsolete." : null,
+        };
+
+        Assert.NotNull(harness.Store.Open(DocA, "cvolo", 1, "disk"));
+        Assert.NotNull(harness.Store.ApplyChanges(DocA, 2, [new DocumentChange(null, "unsaved")]));
+        Assert.True(harness.Store.TryCapture(DocA, out var before));
+        scheduler.Schedule(before.Project);
+
+        await WaitUntil(() => Volatile.Read(ref harness.Backend.PackageLockChecks) > 0, "unchanged lock check");
+        Assert.Equal(0, Volatile.Read(ref harness.Backend.PackageRecoveries));
+        Assert.Equal(1, Volatile.Read(ref harness.Backend.GetDiagnosticsCalls));
+        Assert.True(harness.Store.IsCurrent(before));
+
+        harness.Backend.PackageLockChanged = true;
+        await WaitUntil(() => harness.Publisher.Publishes.Count >= 2, "diagnostics after missed lock event");
+
+        Assert.Equal(1, Volatile.Read(ref harness.Backend.PackageRecoveries));
+        Assert.False(harness.Store.IsCurrent(before));
+        Assert.True(harness.Store.TryCapture(DocA, out var after));
+        Assert.Equal(before.Document.SessionId, after.Document.SessionId);
+        Assert.Equal(2, after.Document.Version.Value);
+        Assert.Equal("unsaved", after.Document.Text);
+        Assert.Equal("unsaved", harness.Publisher.Publishes.Last().Run.DocumentTexts[DocA]);
+        Assert.Null(harness.Publisher.Publishes.Last().Run.PartialAnalysisMessage);
+    }
+
     [Fact]
     public async Task ConcurrentChanges_FinalSnapshotWins_NoOlderResultPublishes()
     {
@@ -489,6 +528,51 @@ public class DiagnosticSchedulerTests
         public bool FailDiagnostics { get; set; }
 
         public int GetDiagnosticsCalls;
+
+        public volatile bool PartialPackageGraph;
+        public volatile bool PackageLockChanged;
+        public int PackageLockChecks;
+        public int PackageRecoveries;
+
+        public bool CanRetryPackageAnalysis(BackendProject project)
+        {
+            return PartialPackageGraph;
+        }
+
+        public bool HasPackageLockChanged(BackendProject project)
+        {
+            Interlocked.Increment(ref PackageLockChecks);
+            return PackageLockChanged;
+        }
+
+        public BackendSnapshot StagePackageLockRecovery(BackendProject project, BackendSnapshot baseline, IReadOnlyList<BackendDocumentHandle> openDocuments)
+        {
+            var current = (FakeSnapshot)baseline;
+            return new FakeSnapshot(current.Texts, current.Generation + 1);
+        }
+
+        public bool CommitClosedDocumentSynchronization(BackendProject project, BackendSnapshot baseline, BackendSnapshot candidate, IReadOnlyList<BackendDocumentHandle> openDocuments, out BackendSnapshot snapshot)
+        {
+            lock (_gate)
+            {
+                snapshot = Project.Current;
+                if (!IsCurrentSnapshot(project, baseline))
+                    return false;
+
+                if (!ReferenceEquals(candidate, baseline))
+                {
+                    var recovered = (FakeSnapshot)candidate;
+                    Project.Generation = recovered.Generation;
+                    Project.Current = recovered;
+                    PackageLockChanged = false;
+                    PartialPackageGraph = false;
+                    Interlocked.Increment(ref PackageRecoveries);
+                    snapshot = recovered;
+                }
+
+                return true;
+            }
+        }
 
         public BackendProject? OpenProject(DocumentUri document)
         {
