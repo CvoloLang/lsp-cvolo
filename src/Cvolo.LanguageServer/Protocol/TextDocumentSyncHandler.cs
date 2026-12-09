@@ -109,7 +109,10 @@ internal sealed class TextDocumentSyncHandler(
                 || !string.Equals(Path.GetFileName(uri.LocalPath), "cvolo.lock.json", StringComparison.Ordinal))
                 continue;
 
-            foreach (BackendProject project in Store.RecoverPackageLock(uri))
+            logger.Debug($"[package-lock] received {change.Type} for '{uri}'.");
+            var refreshed = Store.RecoverPackageLock(uri);
+            logger.Debug($"[package-lock] '{uri}' refreshed {refreshed.Count} project(s).");
+            foreach (BackendProject project in refreshed)
             {
                 recovered.Add(project);
             }
@@ -138,9 +141,14 @@ internal sealed class TextDocumentSyncHandler(
             if (!TryCreateDocumentUri(document?.Uri, out DocumentUri uri) || !IsCvoloDocument(uri))
                 return InputDisposition.Rejected;
 
+            logger.Debug($"[package-lock] explicit analysis retry for '{uri}'.");
             if (Store.RetryPackageAnalysis(uri) is not { } project)
+            {
+                logger.Debug($"[package-lock] no partial project refreshed for '{uri}'.");
                 return InputDisposition.Rejected;
+            }
 
+            logger.Debug($"[package-lock] analysis retry refreshed project for '{uri}'.");
             Scheduler.Schedule(project);
             onPackageAnalysisChanged?.Invoke();
             return InputDisposition.Applied;
