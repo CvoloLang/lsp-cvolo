@@ -5,6 +5,10 @@
     <AssemblyName>cvolo-language-server</AssemblyName>
     <RootNamespace>Cvolo.LanguageServer</RootNamespace>
     <ServerName>cvolo-language-server</ServerName>
+    <!-- The pinned managed Tooling bundle has no NuGet runtime assets.
+         Let the SDK select the correct native library for the publish RID and
+         embed it in the executable, preserving the verified side-file contract. -->
+    <IncludeNativeLibrariesForSelfExtract Condition="'$(PublishSingleFile)' == 'true'">true</IncludeNativeLibrariesForSelfExtract>
   </PropertyGroup>
 
   <!-- Tooling location is produced by build/fetch-tooling.ps1|.sh. -->
@@ -83,6 +87,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- NSec is supplied by Tooling; only its missing native dependency is restored here. -->
+    <PackageReference Include="libsodium" />
     <PackageReference Include="Microsoft.VisualStudio.LanguageServer.Protocol" />
     <PackageReference Include="StreamJsonRpc" />
     <PackageReference Include="System.CommandLine" />

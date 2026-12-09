@@ -1,6 +1,8 @@
 <Project>
   <ItemGroup>
     <PackageVersion Include="coverlet.collector" Version="6.0.4" />
+    <!-- Native dependency of NSec.Cryptography 26.4.0 in published Tooling 0.0.21.2. -->
+    <PackageVersion Include="libsodium" Version="1.0.22" />
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageVersion Include="Microsoft.VisualStudio.LanguageServer.Protocol" Version="17.2.8" />
     <PackageVersion Include="StreamJsonRpc" Version="2.25.29" />

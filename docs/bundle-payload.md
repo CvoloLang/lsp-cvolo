@@ -44,7 +44,13 @@ bundle-manifest.json            the manifest described below
 ```
 
 **The bundle is a single executable entry point, not a single file.** The executable
-embeds the .NET runtime and the server assemblies; the pinned tooling bundle is copied
+embeds the .NET runtime, the server assemblies and RID-specific native dependencies
+selected by the SDK. In particular, the published Tooling 0.0.21.2 supplies
+NSec.Cryptography 26.4.0 but omits its native libsodium dependency. The server
+restores libsodium 1.0.22 through the locked NuGet graph and includes it using
+`IncludeNativeLibrariesForSelfExtract` during single-file publish. The .NET host
+extracts native assets when needed; no system libsodium installation or
+`LD_LIBRARY_PATH` override is required. The pinned tooling bundle is copied
 beside it unchanged, because the server loads `Cvolo.Compiler.Tooling.dll` from its
 application base directory at runtime. Deleting the side files produces a server that
 starts and then cannot compile anything, which is why the payload is mandatory and

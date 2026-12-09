@@ -33,6 +33,11 @@
           "xunit.v3.mtp-v2": "[4.0.1]"
         }
       },
+      "libsodium": {
+        "type": "Transitive",
+        "resolved": "1.0.22",
+        "contentHash": "KPD9SloJFclrsjnhABu7dzWrcyYkwPbvx5l1gRSPAX/0n+OBtSiVCKtGFv4n+ecWUHU0tCG9LSSwoZZx673zBQ=="
+      },
       "MessagePack": {
         "type": "Transitive",
         "resolved": "2.5.302",
@@ -226,6 +231,7 @@
         "dependencies": {
           "Cvolo.LanguageServer.Core": "[0.1.0-alpha.12, )",
           "Cvolo.LanguageServer.Cvolo": "[0.1.0-alpha.12, )",
+          "libsodium": "[1.0.22, )",
           "Microsoft.VisualStudio.LanguageServer.Protocol": "[17.2.8, )",
           "StreamJsonRpc": "[2.25.29, )",
           "System.CommandLine": "[2.0.9, )"
