@@ -658,10 +658,19 @@ internal sealed partial class CvoloLanguageBackend(
                     }
                 }
 
+                var severity = MapSeverity(diagnostic.Severity);
+                var message = diagnostic.Message;
+#if CVOLO_PARTIAL_PACKAGE_ANALYSIS
+                if (diagnostic.IsProvisional)
+                {
+                    severity = BackendDiagnosticSeverity.Warning;
+                    message = $"Provisional (partial semantic analysis): {message}";
+                }
+#endif
                 diagnostics.Add(new BackendDiagnostic(
-                    MapSeverity(diagnostic.Severity),
+                    severity,
                     diagnostic.Id,
-                    diagnostic.Message,
+                    message,
                     location,
                     related));
             }
