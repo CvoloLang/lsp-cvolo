@@ -75,6 +75,52 @@ public class CvoloLibraryClosureTests : IDisposable
     }
 
     [Fact]
+    public void StagedImportClosure_PublishesProjectOnlyOnCommit()
+    {
+        var session = (CvoloProjectSession)_backend.OpenProject(MainUri)!;
+        var handle = _backend.Resolve(session, MainUri);
+        var original = session.Project;
+        var before = (ToolingBackendSnapshot)_backend.CaptureCurrentSnapshot(session);
+
+        var (staged, generation) = _backend.StageDocumentUpdate(session, handle,
+            "using System;\nint Main() { Console.WriteLine(\"hi\"); return 0; }\n");
+
+        var next = (ToolingBackendSnapshot)staged;
+        Assert.Contains(next.Snapshot.Documents.Values, IsConsole);
+        Assert.Same(original, session.Project);
+        Assert.Same(before.Snapshot, session.Current);
+        Assert.Equal(before.Generation, session.Generation);
+        Assert.DoesNotContain(session.Project.InitialSnapshot.Documents.Values, IsConsole);
+
+        _backend.CommitDocumentUpdate(session, handle, staged, generation);
+
+        Assert.NotSame(original, session.Project);
+        Assert.Same(next.Snapshot, session.Project.InitialSnapshot);
+        Assert.Same(next.Snapshot, session.Current);
+        Assert.Equal(generation, session.Generation);
+        Assert.True(_backend.IsCurrentSnapshot(session, staged));
+    }
+
+    [Fact]
+    public void StaleStagedImportClosure_DoesNotReplaceCommittedProject()
+    {
+        var session = (CvoloProjectSession)_backend.OpenProject(MainUri)!;
+        var handle = _backend.Resolve(session, MainUri);
+        var original = session.Project;
+        var (staged, generation) = _backend.StageDocumentUpdate(session, handle,
+            "using System;\nint Main() { Console.WriteLine(\"hi\"); return 0; }\n");
+
+        var committed = (ToolingBackendSnapshot)_backend.UpdateDocument(session, handle, "int Main() { return 1; }\n");
+        _backend.CommitDocumentUpdate(session, handle, staged, generation);
+
+        Assert.Same(original, session.Project);
+        Assert.Same(committed.Snapshot, session.Current);
+        Assert.Equal(committed.Generation, session.Generation);
+        Assert.DoesNotContain(session.Current.Documents.Values, IsConsole);
+        Assert.DoesNotContain(session.Project.InitialSnapshot.Documents.Values, IsConsole);
+    }
+
+    [Fact]
     public void DidChangeRemovingUsing_AdvancesClosureCoherently()
     {
         var project = _backend.OpenProject(MainUri)!;

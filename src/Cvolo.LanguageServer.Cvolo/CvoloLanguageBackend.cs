@@ -226,9 +226,9 @@ internal sealed partial class CvoloLanguageBackend(
         lock (session.Gate)
         {
             long proposed = session.Generation + 1;
-            ProjectSnapshot next = ComputeSnapshot(session, document.DocumentId, text);
+            var (next, advancedProject) = ComputeSnapshot(session, document.DocumentId, text);
             LogTiming("StageDocumentUpdate", stopwatch, $"project='{session.Project.ProjectPath}', documentId={document.DocumentId}, textLength={text.Length}, proposed={proposed}", 50);
-            return (new ToolingBackendSnapshot(next, proposed), proposed);
+            return (new ToolingBackendSnapshot(next, proposed, advancedProject), proposed);
         }
     }
 
@@ -241,12 +241,15 @@ internal sealed partial class CvoloLanguageBackend(
 
         lock (session.Gate)
         {
-            if (generationCommitted <= session.Generation)
+            if (generationCommitted != toolingSnapshot.Generation || generationCommitted != session.Generation + 1)
             {
-                // Stale commit - ignore. Generation must be strictly increasing.
+                // A staged update is valid only for the generation it was computed from.
                 LogTiming("CommitDocumentUpdate(stale)", stopwatch, $"project='{session.Project.ProjectPath}', documentId={document.DocumentId}, committed={generationCommitted}, current={session.Generation}", 50);
                 return;
             }
+            if (toolingSnapshot.AdvancedProject is { } advancedProject)
+                session.SetProject(advancedProject);
+
             session.CommitStaged(toolingSnapshot.Snapshot, generationCommitted);
             LogTiming("CommitDocumentUpdate", stopwatch, $"project='{session.Project.ProjectPath}', documentId={document.DocumentId}, generation={generationCommitted}", 50);
         }
@@ -270,15 +273,21 @@ internal sealed partial class CvoloLanguageBackend(
 
     private ProjectSnapshot AdvanceSnapshot(CvoloProjectSession session, DocumentId documentId, string text)
     {
-        ProjectSnapshot next = ComputeSnapshot(session, documentId, text);
+        var (next, advancedProject) = ComputeSnapshot(session, documentId, text);
+        if (advancedProject is not null)
+            session.SetProject(advancedProject);
+
         session.Advance(next);
         return next;
     }
 
-    private ProjectSnapshot ComputeSnapshot(CvoloProjectSession session, DocumentId documentId, string text)
+    /// <summary>
+    /// Computes the next snapshot and any replacement project without publishing either to the session.
+    /// </summary>
+    private (ProjectSnapshot Snapshot, CvoloProject? AdvancedProject) ComputeSnapshot(CvoloProjectSession session, DocumentId documentId, string text)
     {
         if (!session.Current.TryGetDocument(documentId, out DocumentSnapshot? edited))
-            return session.Current;
+            return (session.Current, null);
 
         // WithDocument is the cheap per-keystroke path: keep all overlays and reuse
         // the existing project universe. Imports are an exception because they can
@@ -286,10 +295,10 @@ internal sealed partial class CvoloLanguageBackend(
         if (!session.IsPackageSource && ImportsChanged(edited.Text.ToString(), text))
             return ComputeImportClosure(session, documentId, edited.FilePath, text);
 
-        return session.Current.WithDocument(documentId, SourceText.From(text));
+        return (session.Current.WithDocument(documentId, SourceText.From(text)), null);
     }
 
-    private ProjectSnapshot ComputeImportClosure(CvoloProjectSession session, DocumentId documentId, string filePath, string text)
+    private (ProjectSnapshot Snapshot, CvoloProject? AdvancedProject) ComputeImportClosure(CvoloProjectSession session, DocumentId documentId, string filePath, string text)
     {
         var stopwatch = Stopwatch.StartNew();
         var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -303,39 +312,33 @@ internal sealed partial class CvoloLanguageBackend(
         // from the captured bytes. The rebuild performs zero disk I/O and produces a
         // fresh syntax/context tree, so an imported-file change never aliases the
         // previous generation's analysis.
-        if (TryComputeImportClosureFromCapture(session, overrides, out ProjectSnapshot? capturedNext))
+        if (TryComputeImportClosureFromCapture(session, overrides, out ProjectSnapshot? capturedNext, out CvoloProject? capturedProject))
         {
             LogTiming("ComputeImportClosure(capture)", stopwatch, $"file='{filePath}', overrides={overrides.Count}, documents={capturedNext!.Documents.Count}", 100);
-            return capturedNext;
+            return (capturedNext!, capturedProject);
         }
 
         try
         {
             CvoloProject advanced = session.Project.Advance(overrides);
-            session.SetProject(advanced);
             LogTiming("ComputeImportClosure", stopwatch, $"file='{filePath}', overrides={overrides.Count}, documents={advanced.InitialSnapshot.Documents.Count}", 100);
-            return advanced.InitialSnapshot;
+            return (advanced.InitialSnapshot, advanced);
         }
         catch (Exception ex)
         {
             _logger.Write(CoreLogLevel.Warning, $"Import closure refresh failed for '{filePath}': {ex.Message}");
-            return session.Current.WithDocument(documentId, SourceText.From(text));
+            return (session.Current.WithDocument(documentId, SourceText.From(text)), null);
         }
-    }
-
-    private ProjectSnapshot AdvanceImportClosure(CvoloProjectSession session, DocumentId documentId, string filePath, string text)
-    {
-        ProjectSnapshot next = ComputeImportClosure(session, documentId, filePath, text);
-        session.Advance(next);
-        return next;
     }
 
     private bool TryComputeImportClosureFromCapture(
         CvoloProjectSession session,
         IReadOnlyDictionary<string, string> overrides,
-        out ProjectSnapshot? next)
+        out ProjectSnapshot? next,
+        out CvoloProject? advancedProject)
     {
         next = null;
+        advancedProject = null;
         try
         {
             var toolingAssembly = session.Workspace.GetType().Assembly;
@@ -372,7 +375,7 @@ internal sealed partial class CvoloLanguageBackend(
                 build.GetType().GetProperty("Snapshot")?.GetValue(build) is not ProjectSnapshot readySnapshot)
                 return false;
 
-            session.SetProject(readyProject);
+            advancedProject = readyProject;
             next = readySnapshot;
             return true;
         }
@@ -383,16 +386,6 @@ internal sealed partial class CvoloLanguageBackend(
             _logger.Write(CoreLogLevel.Debug, $"Capture-based import closure refresh unavailable: {ex.Message}");
             return false;
         }
-    }
-
-    private bool TryAdvanceImportClosureFromCapture(CvoloProjectSession session, IReadOnlyDictionary<string, string> overrides, out ProjectSnapshot? next)
-    {
-        if (TryComputeImportClosureFromCapture(session, overrides, out next))
-        {
-            session.Advance(next!);
-            return true;
-        }
-        return false;
     }
 
     private static bool ImportsChanged(string before, string after)
@@ -1330,11 +1323,16 @@ internal sealed class CvoloDocumentHandle(DocumentId documentId) : BackendDocume
     public DocumentId DocumentId { get; } = documentId;
 }
 
-internal sealed class ToolingBackendSnapshot(ProjectSnapshot snapshot, long generation) : BackendSnapshot
+internal sealed class ToolingBackendSnapshot(ProjectSnapshot snapshot, long generation, CvoloProject? advancedProject = null) : BackendSnapshot
 {
     public ProjectSnapshot Snapshot { get; } = snapshot;
 
     public long Generation { get; } = generation;
+
+    /// <summary>
+    /// The replacement semantic universe, if any, to publish only when the staged generation commits.
+    /// </summary>
+    public CvoloProject? AdvancedProject { get; } = advancedProject;
 }
 
 /// <summary>
