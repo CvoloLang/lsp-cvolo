@@ -31,6 +31,36 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
     // hold atomically (see TryCommitDiagnostics).
     private readonly Lock _publicationGate = new();
 
+    /// <summary>
+    /// Measures acquisition and hold time separately for every publication scope,
+    /// including early returns and exceptions. The lock itself is unchanged.
+    /// </summary>
+    private readonly ref struct PublicationGateScope
+    {
+        private readonly Lock _gate;
+        private readonly ServerMetrics? _metrics;
+        private readonly long _acquired;
+        private readonly long _waitTicks;
+
+        public PublicationGateScope(Lock gate, ServerMetrics? metrics)
+        {
+            _gate = gate;
+            _metrics = metrics;
+            long started = metrics is null ? 0 : Stopwatch.GetTimestamp();
+            gate.Enter();
+            _acquired = metrics is null ? 0 : Stopwatch.GetTimestamp();
+            _waitTicks = _acquired - started;
+        }
+
+        public void Dispose()
+        {
+            long holdTicks = _metrics is null ? 0 : Stopwatch.GetTimestamp() - _acquired;
+            _gate.Exit();
+            _metrics?.RecordPublicationGateWait(_waitTicks);
+            _metrics?.RecordPublicationGateHold(holdTicks);
+        }
+    }
+
     private void LogTiming(string operation, Stopwatch stopwatch, string detail, int thresholdMs = 50)
     {
         if (stopwatch.ElapsedMilliseconds >= thresholdMs)
@@ -94,9 +124,8 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
             // publication gate while the backend discovers the project, reads
             // files and parses (INC S1: no Tooling call or I/O in publication
             // gates). The per-uri gate serializes concurrent opens of one uri.
-            lock (_publicationGate)
+            using (new PublicationGateScope(_publicationGate, _metrics))
             {
-                _metrics?.RecordPublicationGateHold(stopwatch.ElapsedTicks);
                 if (_documents.ContainsKey(uri))
                 {
                     _logger.Write(CoreLogLevel.Warning, $"Duplicate didOpen ignored for '{uri}'.");
@@ -123,19 +152,16 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
             while (true)
             {
                 var (snapshot, proposedGeneration) = backend.StageDocumentUpdate(project, handle, effectiveText);
-                var publishWatch = Stopwatch.StartNew();
-                lock (_publicationGate)
+                using (new PublicationGateScope(_publicationGate, _metrics))
                 {
                     if (_documents.ContainsKey(uri))
                     {
                         _logger.Write(CoreLogLevel.Warning, $"Duplicate didOpen ignored for '{uri}'.");
-                        _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
                         return null;
                     }
 
                     if (!backend.CommitDocumentUpdate(project, handle, snapshot, proposedGeneration))
                     {
-                        _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
                         continue;
                     }
 
@@ -149,7 +175,6 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
                         snapshot);
                     _documents[uri] = new DocumentEntry(state, project, handle);
                     _logger.Write(CoreLogLevel.Info, $"Opened '{uri}' v{version} ({languageId}).");
-                    _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
                     LogTiming("DocumentStore.Open", stopwatch, $"uri='{uri}', version={version}, textLength={effectiveText.Length}", 100);
                     _metrics?.RecordDidOpen();
                     return state;
@@ -178,7 +203,7 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
             DocumentState currentState;
             BackendProject project;
             BackendDocumentHandle handle;
-            lock (_publicationGate)
+            using (new PublicationGateScope(_publicationGate, _metrics))
             {
                 if (!_documents.TryGetValue(uri, out DocumentEntry? current))
                 {
@@ -195,7 +220,6 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
 
                 project = current.Project;
                 handle = current.Handle;
-                _metrics?.RecordPublicationGateHold(stopwatch.ElapsedTicks);
             }
 
             if (!IncrementalTextEditor.TryApplyChanges(currentState.Text, changes, out string newText))
@@ -209,13 +233,11 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
             while (true)
             {
                 var (snapshot, proposedGeneration) = backend.StageDocumentUpdate(project, handle, newText);
-                var publishWatch = Stopwatch.StartNew();
-                lock (_publicationGate)
+                using (new PublicationGateScope(_publicationGate, _metrics))
                 {
                     if (!_documents.TryGetValue(uri, out DocumentEntry? latest) || latest.State.SessionId != currentState.SessionId || latest.State.Version != currentState.Version)
                     {
                         _logger.Write(CoreLogLevel.Debug, $"Discarded didChange v{version} for '{uri}': revision advanced during advance.");
-                        _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
                         return null;
                     }
 
@@ -223,7 +245,6 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
                     {
                         // The document is still current but another project generation won.
                         // Recompute the candidate without dropping this editor notification.
-                        _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
                         continue;
                     }
 
@@ -237,7 +258,6 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
                     _logger.Write(CoreLogLevel.Debug, $"Changed '{uri}' v{version}: {changes.Count} change(s).");
                     _metrics?.RecordDidChange();
                     _metrics?.RecordSnapshotAdvance();
-                    _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
                     LogTiming("DocumentStore.ApplyChanges", stopwatch, $"uri='{uri}', version={version}, changes={changes.Count}, textLength={newText.Length}", 50);
                     return next;
                 }
@@ -261,9 +281,8 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
             // synchronization must continue to treat its editor text as authoritative.
             BackendProject project;
             BackendDocumentHandle handle;
-            lock (_publicationGate)
+            using (new PublicationGateScope(_publicationGate, _metrics))
             {
-                _metrics?.RecordPublicationGateHold(stopwatch.ElapsedTicks);
                 if (!_documents.TryGetValue(uri, out DocumentEntry? current))
                 {
                     _logger.Write(CoreLogLevel.Warning, $"didClose for unopened document '{uri}' ignored.");
@@ -279,17 +298,14 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
                 while (true)
                 {
                     var (snapshot, proposedGeneration) = backend.StageBaselineRestore(project, handle);
-                    var publishWatch = Stopwatch.StartNew();
-                    lock (_publicationGate)
+                    using (new PublicationGateScope(_publicationGate, _metrics))
                     {
                         if (!backend.CommitDocumentUpdate(project, handle, snapshot, proposedGeneration))
                         {
-                            _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
                             continue;
                         }
 
                         _documents.TryRemove(uri, out _);
-                        _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
                         break;
                     }
                 }
@@ -299,7 +315,7 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
                 // The editor has closed the document even if the backend could not restore it.
                 // Preserve close-for-failure behavior; the next closed-file synchronization
                 // can retry reading the disk state.
-                lock (_publicationGate)
+                using (new PublicationGateScope(_publicationGate, _metrics))
                 {
                     _documents.TryRemove(uri, out _);
                 }
@@ -335,7 +351,7 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
     public bool TryCapture(DocumentUri uri, out SemanticRequestContext context)
     {
         var stopwatch = Stopwatch.StartNew();
-        lock (_publicationGate)
+        using (new PublicationGateScope(_publicationGate, _metrics))
         {
             if (_documents.TryGetValue(uri, out DocumentEntry? current))
             {
@@ -373,7 +389,7 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
     public bool TryCaptureSemanticEdit(DocumentUri uri, out SemanticEditRequestContext context)
     {
         var stopwatch = Stopwatch.StartNew();
-        lock (_publicationGate)
+        using (new PublicationGateScope(_publicationGate, _metrics))
         {
             if (!_documents.TryGetValue(uri, out DocumentEntry? current))
             {
@@ -453,7 +469,7 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
     public bool TryCaptureDiagnosticRun(BackendProject project, out DiagnosticRunContext context)
     {
         var stopwatch = Stopwatch.StartNew();
-        lock (_publicationGate)
+        using (new PublicationGateScope(_publicationGate, _metrics))
         {
             BackendSnapshot snapshot = CaptureSynchronizedSnapshot(project);
             var targets = new List<DiagnosticPublishTarget>();
@@ -518,7 +534,7 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
     /// </summary>
     public bool IsCurrent(SemanticRequestContext context)
     {
-        lock (_publicationGate)
+        using (new PublicationGateScope(_publicationGate, _metrics))
         {
             return IsCurrent(context.Uri, context.SessionId, context.Version, context.Project)
                 && backend.IsCurrentSnapshot(context.Project, context.CurrentProjectSnapshot);
@@ -537,6 +553,7 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
         await _interactiveQueryGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            _metrics?.RecordInteractiveQueryWait(stopwatch.ElapsedTicks);
             LogTiming("DocumentStore.InteractiveQuery(wait)", stopwatch, $"operation={operation}, uri='{context.Uri}', version={context.Version}", 50);
             if (!IsCurrent(context))
             {
@@ -551,10 +568,17 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
             }
 
             stopwatch.Restart();
-            T result = await Task.Run(query, cancellationToken).ConfigureAwait(false);
-            LogTiming("DocumentStore.InteractiveQuery(run)", stopwatch, $"operation={operation}, uri='{context.Uri}', version={context.Version}", 50);
-            _metrics?.RecordInteractiveQueryRun();
-            return result;
+            try
+            {
+                T result = await Task.Run(query, cancellationToken).ConfigureAwait(false);
+                LogTiming("DocumentStore.InteractiveQuery(run)", stopwatch, $"operation={operation}, uri='{context.Uri}', version={context.Version}", 50);
+                _metrics?.RecordInteractiveQueryRun();
+                return result;
+            }
+            finally
+            {
+                _metrics?.RecordInteractiveQueryExecution(stopwatch.ElapsedTicks);
+            }
         }
         finally
         {
@@ -576,7 +600,7 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
     {
         ArgumentNullException.ThrowIfNull(commit);
         var stopwatch = Stopwatch.StartNew();
-        lock (_publicationGate)
+        using (new PublicationGateScope(_publicationGate, _metrics))
         {
             if (!backend.IsCurrentSnapshot(context.Project, context.CurrentProjectSnapshot))
             {

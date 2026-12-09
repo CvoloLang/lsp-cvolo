@@ -445,7 +445,7 @@ public class DocumentStoreTests
         Assert.Equal(1, metrics.DidChange);
         Assert.Equal(1, metrics.DidClose);
         Assert.Equal(1, metrics.SnapshotAdvances);
-        Assert.Equal(6, metrics.PublicationGateHolds);
+        Assert.Equal(7, metrics.PublicationGateHolds);
         Assert.Contains("didChange=1", metrics.FormatReport());
     }
 
@@ -463,6 +463,51 @@ public class DocumentStoreTests
         Assert.Equal(0, result);
         Assert.Equal(1, metrics.InteractiveQueriesSkippedStale);
         Assert.Equal(0, metrics.InteractiveQueriesRun);
+        Assert.Equal(1, metrics.InteractiveQueryWaits);
+        Assert.Equal(0, metrics.InteractiveQueryExecutions);
+    }
+
+    [Fact]
+    public void Metrics_RecordReadAndDiagnosticScopesIncludingRejectedInputs()
+    {
+        var metrics = new ServerMetrics();
+        var store = new DocumentStore(new FakeBackend(), new RecordingCoreLogger(), metrics);
+
+        Assert.NotNull(store.Open(A, "cvolo", 1, "text"));
+        Assert.True(store.TryCapture(A, out var context));
+        Assert.True(store.IsCurrent(context));
+        Assert.True(store.TryCaptureSemanticEdit(A, out _));
+        Assert.True(store.TryCaptureDiagnosticRun(context.Project, out var run));
+        Assert.True(store.TryCommitDiagnostics(run, _ => { }));
+
+        Assert.Equal(7, metrics.PublicationGateHolds);
+
+        Assert.Null(store.Open(A, "cvolo", 1, "duplicate"));
+        Assert.Null(store.ApplyChanges(A, 1, [new DocumentChange(null, "stale")]));
+
+        Assert.Equal(9, metrics.PublicationGateHolds);
+        Assert.True(metrics.PublicationGateHoldTotalMs >= metrics.PublicationGateHoldMaxMs);
+        Assert.True(metrics.PublicationGateWaitTotalMs >= metrics.PublicationGateWaitMaxMs);
+    }
+
+    [Fact]
+    public async Task Metrics_RecordInteractiveExecutionEvenWhenQueryThrows()
+    {
+        var metrics = new ServerMetrics();
+        var store = new DocumentStore(new FakeBackend(), new RecordingCoreLogger(), metrics);
+        Assert.NotNull(store.Open(A, "cvolo", 1, "text"));
+        Assert.True(store.TryCapture(A, out var context));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            store.RunInteractiveQueryAsync<int>(context, "hover", () => throw new InvalidOperationException(), CancellationToken.None));
+        int result = await store.RunInteractiveQueryAsync(context, "hover", () => 42, CancellationToken.None);
+
+        Assert.Equal(42, result);
+        Assert.Equal(2, metrics.InteractiveQueryWaits);
+        Assert.Equal(2, metrics.InteractiveQueryExecutions);
+        Assert.Equal(1, metrics.InteractiveQueriesRun);
+        Assert.True(metrics.InteractiveQueryWaitTotalMs >= metrics.InteractiveQueryWaitMaxMs);
+        Assert.True(metrics.InteractiveQueryExecutionTotalMs >= metrics.InteractiveQueryExecutionMaxMs);
     }
 
     private sealed class FakeBackend : ILanguageBackend

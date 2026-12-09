@@ -24,6 +24,14 @@ internal sealed class ServerMetrics
     private long _publicationGateHolds;
     private long _publicationGateHoldTicks;
     private long _publicationGateHoldMaxTicks;
+    private long _publicationGateWaitTicks;
+    private long _publicationGateWaitMaxTicks;
+    private long _interactiveQueryWaits;
+    private long _interactiveQueryWaitTicks;
+    private long _interactiveQueryWaitMaxTicks;
+    private long _interactiveQueryExecutions;
+    private long _interactiveQueryExecutionTicks;
+    private long _interactiveQueryExecutionMaxTicks;
     private long _analysisRunsStarted;
     private long _analysisRunsCompleted;
     private long _analysisRunsFailed;
@@ -51,6 +59,22 @@ internal sealed class ServerMetrics
     public double PublicationGateHoldTotalMs => TicksToMs(Interlocked.Read(ref _publicationGateHoldTicks));
 
     public double PublicationGateHoldMaxMs => TicksToMs(Interlocked.Read(ref _publicationGateHoldMaxTicks));
+
+    public double PublicationGateWaitTotalMs => TicksToMs(Interlocked.Read(ref _publicationGateWaitTicks));
+
+    public double PublicationGateWaitMaxMs => TicksToMs(Interlocked.Read(ref _publicationGateWaitMaxTicks));
+
+    public long InteractiveQueryWaits => Interlocked.Read(ref _interactiveQueryWaits);
+
+    public double InteractiveQueryWaitTotalMs => TicksToMs(Interlocked.Read(ref _interactiveQueryWaitTicks));
+
+    public double InteractiveQueryWaitMaxMs => TicksToMs(Interlocked.Read(ref _interactiveQueryWaitMaxTicks));
+
+    public long InteractiveQueryExecutions => Interlocked.Read(ref _interactiveQueryExecutions);
+
+    public double InteractiveQueryExecutionTotalMs => TicksToMs(Interlocked.Read(ref _interactiveQueryExecutionTicks));
+
+    public double InteractiveQueryExecutionMaxMs => TicksToMs(Interlocked.Read(ref _interactiveQueryExecutionMaxTicks));
 
     public void RecordDidOpen() => Interlocked.Increment(ref _didOpen);
 
@@ -94,6 +118,36 @@ internal sealed class ServerMetrics
         UpdateMax(ref _publicationGateHoldMaxTicks, elapsedStopwatchTicks);
     }
 
+    /// <summary>
+    /// Records acquisition latency separately from the time spent holding the gate.
+    /// </summary>
+    public void RecordPublicationGateWait(long elapsedStopwatchTicks)
+    {
+        Interlocked.Add(ref _publicationGateWaitTicks, elapsedStopwatchTicks);
+        UpdateMax(ref _publicationGateWaitMaxTicks, elapsedStopwatchTicks);
+    }
+
+    /// <summary>
+    /// Records waits that acquired the interactive gate, including requests then skipped as stale.
+    /// </summary>
+    public void RecordInteractiveQueryWait(long elapsedStopwatchTicks)
+    {
+        Interlocked.Increment(ref _interactiveQueryWaits);
+        Interlocked.Add(ref _interactiveQueryWaitTicks, elapsedStopwatchTicks);
+        UpdateMax(ref _interactiveQueryWaitMaxTicks, elapsedStopwatchTicks);
+    }
+
+    /// <summary>
+    /// Records elapsed time for each attempted interactive execution, including failures.
+    /// This is wall-clock time, including task scheduling, not compiler CPU time.
+    /// </summary>
+    public void RecordInteractiveQueryExecution(long elapsedStopwatchTicks)
+    {
+        Interlocked.Increment(ref _interactiveQueryExecutions);
+        Interlocked.Add(ref _interactiveQueryExecutionTicks, elapsedStopwatchTicks);
+        UpdateMax(ref _interactiveQueryExecutionMaxTicks, elapsedStopwatchTicks);
+    }
+
     public ServerMetricsSnapshot Capture() => new(
         DidOpen,
         DidChange,
@@ -109,7 +163,15 @@ internal sealed class ServerMetrics
         AnalysisRunsStarted,
         AnalysisRunsCompleted,
         AnalysisRunsFailed,
-        InteractiveQueriesOnPendingGeneration);
+        InteractiveQueriesOnPendingGeneration,
+        PublicationGateWaitTotalMs,
+        PublicationGateWaitMaxMs,
+        InteractiveQueryWaits,
+        InteractiveQueryWaitTotalMs,
+        InteractiveQueryWaitMaxMs,
+        InteractiveQueryExecutions,
+        InteractiveQueryExecutionTotalMs,
+        InteractiveQueryExecutionMaxMs);
 
     /// <summary>Renders a single-line, log-friendly report of the current counters.</summary>
     public string FormatReport()
@@ -130,7 +192,15 @@ internal sealed class ServerMetrics
             .Append(" diagnosticCommitsDiscarded=").Append(s.DiagnosticCommitsDiscarded)
             .Append(" publicationGateHolds=").Append(s.PublicationGateHolds)
             .Append(" publicationGateHoldTotalMs=").Append(s.PublicationGateHoldTotalMs.ToString("F3"))
-            .Append(" publicationGateHoldMaxMs=").Append(s.PublicationGateHoldMaxMs.ToString("F3"));
+            .Append(" publicationGateHoldMaxMs=").Append(s.PublicationGateHoldMaxMs.ToString("F3"))
+            .Append(" publicationGateWaitTotalMs=").Append(s.PublicationGateWaitTotalMs.ToString("F3"))
+            .Append(" publicationGateWaitMaxMs=").Append(s.PublicationGateWaitMaxMs.ToString("F3"))
+            .Append(" interactiveQueryWaits=").Append(s.InteractiveQueryWaits)
+            .Append(" interactiveQueryWaitTotalMs=").Append(s.InteractiveQueryWaitTotalMs.ToString("F3"))
+            .Append(" interactiveQueryWaitMaxMs=").Append(s.InteractiveQueryWaitMaxMs.ToString("F3"))
+            .Append(" interactiveQueryExecutions=").Append(s.InteractiveQueryExecutions)
+            .Append(" interactiveQueryExecutionTotalMs=").Append(s.InteractiveQueryExecutionTotalMs.ToString("F3"))
+            .Append(" interactiveQueryExecutionMaxMs=").Append(s.InteractiveQueryExecutionMaxMs.ToString("F3"));
         return builder.ToString();
     }
 
@@ -168,4 +238,12 @@ internal readonly record struct ServerMetricsSnapshot(
     long AnalysisRunsStarted,
     long AnalysisRunsCompleted,
     long AnalysisRunsFailed,
-    long InteractiveQueriesOnPendingGeneration);
+    long InteractiveQueriesOnPendingGeneration,
+    double PublicationGateWaitTotalMs,
+    double PublicationGateWaitMaxMs,
+    long InteractiveQueryWaits,
+    double InteractiveQueryWaitTotalMs,
+    double InteractiveQueryWaitMaxMs,
+    long InteractiveQueryExecutions,
+    double InteractiveQueryExecutionTotalMs,
+    double InteractiveQueryExecutionMaxMs);
