@@ -2,6 +2,7 @@ using Cvolo.LanguageServer.Core;
 using Cvolo.LanguageServer.Core.Backend;
 using Cvolo.LanguageServer.Core.Diagnostics;
 using Cvolo.LanguageServer.Core.Documents;
+using Cvolo.LanguageServer.Core.Logging;
 using Cvolo.LanguageServer.Protocol;
 using Cvolo.LanguageServer.Tests.TestSupport;
 using Microsoft.VisualStudio.LanguageServer.Protocol;
@@ -29,13 +30,14 @@ public class SemanticTokensConcurrencyTests : IDisposable
     private readonly TestWorkspace _workspace;
     private readonly BlockingBackend _backend;
     private readonly DocumentStore _store;
+    private readonly CaptureCountingLogger _logger = new();
     private readonly ProtocolSession _session;
 
     public SemanticTokensConcurrencyTests()
     {
         _workspace = TestWorkspace.CreateProject(["a.cvl", "b.cvl"]);
         _backend = new BlockingBackend();
-        _store = new DocumentStore(_backend, new RecordingCoreLogger());
+        _store = new DocumentStore(_backend, _logger);
         _session = ProtocolSession.Start(storeFactory: () => _store);
     }
 
@@ -256,6 +258,7 @@ public class SemanticTokensConcurrencyTests : IDisposable
         var coreUri = DocumentUri.Create(_workspace.PathOf("a.cvl"));
 
         _session.Server.ResetServerFrames();
+        int capturedBefore = _logger.CapturedRequests;
         _backend.ArmNavigation();
         Task<JObject?>[] inFlight =
         [
@@ -263,19 +266,30 @@ public class SemanticTokensConcurrencyTests : IDisposable
             _session.Client.SemanticTokensAsync(Uri("a.cvl")),
             _session.Client.SemanticTokensAsync(Uri("a.cvl")),
         ];
-        Assert.True(_backend.WaitUntilNavigationEntered(TimeSpan.FromSeconds(5)), "backend semantic tokens should be entered");
-
-        // The user keeps typing while every request is still in flight.
-        for (var version = 2; version <= 4; version++)
+        try
         {
-            await _session.Client.NotifyDidChangeAsync(
-                Uri("a.cvl"),
-                version,
-                new TextDocumentContentChangeEvent { Text = $"int main() {{ return {version}; }}\n" });
-        }
+            Assert.True(_backend.WaitUntilNavigationEntered(TimeSpan.FromSeconds(5)), "backend semantic tokens should be entered");
 
-        await _session.Client.WaitUntilAsync(() => _store.TryGet(coreUri, out var state) && state.Version.Value == 4, "a.cvl v4");
-        _backend.ReleaseNavigation();
+            // Ingress admission does not imply snapshot capture. Wait until every request has
+            // actually captured v1 before invalidating it; the interactive gate blocks the
+            // other requests before backend execution, not before capture.
+            await _session.Client.WaitUntilAsync(
+                () => _logger.CapturedRequests == capturedBefore + inFlight.Length, "all semantic requests captured v1");
+
+            for (var version = 2; version <= 4; version++)
+            {
+                await _session.Client.NotifyDidChangeAsync(
+                    Uri("a.cvl"),
+                    version,
+                    new TextDocumentContentChangeEvent { Text = $"int main() {{ return {version}; }}\n" });
+            }
+
+            await _session.Client.WaitUntilAsync(() => _store.TryGet(coreUri, out var state) && state.Version.Value == 4, "a.cvl v4");
+        }
+        finally
+        {
+            _backend.ReleaseNavigation();
+        }
 
         foreach (Task<JObject?> request in inFlight)
         {
@@ -343,4 +357,22 @@ public class SemanticTokensConcurrencyTests : IDisposable
 
         Assert.NotNull(await _session.Client.SemanticTokensAsync(Uri("a.cvl")).WithTimeout("next semantic tokens"));
     }
+
+    /// <summary>
+    /// Counts completed interactive captures without relying on thread-unsafe log collections.
+    /// Diagnostic and semantic-edit captures use different operation names.
+    /// </summary>
+    private sealed class CaptureCountingLogger : ICoreLogger
+    {
+        private int _capturedRequests;
+
+        public int CapturedRequests => Volatile.Read(ref _capturedRequests);
+
+        public void Write(CoreLogLevel level, string message)
+        {
+            if (message.StartsWith("[perf] DocumentStore.TryCapture took ", StringComparison.Ordinal))
+                Interlocked.Increment(ref _capturedRequests);
+        }
+    }
+
 }
