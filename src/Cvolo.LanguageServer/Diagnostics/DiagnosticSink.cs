@@ -79,6 +79,30 @@ internal sealed class DiagnosticSink(ILspLogger? logger = null)
         lane.Enqueue(parameters);
     }
 
+    /// <summary>
+    /// Reports a project-level failure independently of source diagnostic publication.
+    /// </summary>
+    public void ShowError(string message)
+    {
+        JsonRpc? rpc;
+        lock (_lock)
+        {
+            rpc = _rpc;
+        }
+
+        if (rpc is null)
+            return;
+
+        try
+        {
+            ObserveNotification(rpc.NotifyWithParameterObjectAsync("window/showMessage", new { type = 1, message }), _logger);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning($"Showing project load error failed: {ex.Message}");
+        }
+    }
+
     private void OnLaneFault(Exception ex)
     {
         _logger.Warning($"Publishing diagnostics failed: {ex.Message}");

@@ -129,6 +129,33 @@ public class DiagnosticPublicationTests : IDisposable
             "recovered source clears diagnostics");
     }
 
+    [Fact]
+    public async Task FailedProjectOpen_PublishesErrorAndClearsOnClose()
+    {
+        var secondProject = _workspace.PathOf("Other.cvlproj");
+        File.Copy(_workspace.ProjectFilePath, secondProject);
+        await InitializeWithVersionSupportAsync();
+
+        await _session.Client.NotifyDidOpenAsync(MainUri, "cvolo", 1, ValidText).WithTimeout("failed didOpen");
+        await WaitForAsync(published => published.Count > 0 && published.Last().Count == 1, "project load diagnostic");
+
+        var failed = DiagnosticFrames.ForUri(_session.Server, MainUri).Last();
+        var diagnostic = (JObject)failed.Diagnostics[0];
+        Assert.Equal(1, diagnostic["severity"]!.Value<int>());
+        Assert.Contains("more than one .cvlproj", diagnostic["message"]!.Value<string>());
+        Assert.Contains("Semantic features are unavailable", diagnostic["message"]!.Value<string>());
+        Assert.Null(failed.Version);
+        Assert.Empty(_session.Server.Store.OpenUris);
+
+        await _session.Client.NotifyDidCloseAsync(MainUri).WithTimeout("close rejected document");
+        await WaitForAsync(published => published.Last().Count == 0, "failed diagnostic cleared");
+
+        File.Delete(secondProject);
+        await _session.Client.NotifyDidOpenAsync(MainUri, "cvolo", 2, ValidText).WithTimeout("reopen fixed project");
+        await WaitForAsync(published => published.Count >= 3 && published.Last().Count == 0, "normal diagnostics restored");
+        Assert.Single(_session.Server.Store.OpenUris);
+    }
+
     private Task InitializeAsync()
     {
         return _session.Client.InitializeAsync(processId: null, rootPath: _workspace.DirectoryPath).WithTimeout("initialize");

@@ -29,6 +29,12 @@ internal abstract class BackendDocumentHandle
 }
 
 /// <summary>
+/// A project-level failure before a semantic snapshot can be created.
+/// The root identifies the project for notification deduplication; no source span exists.
+/// </summary>
+internal sealed record BackendProjectLoadFailure(string Root, string Message, string? Code = null);
+
+/// <summary>
 /// Boundary the core calls to keep compiler-side state coherent with the
 /// editor text it manages. Implemented by a language-specific adapter
 /// (CvoloLanguageServer.Cvolo) that owns project discovery and the
@@ -43,6 +49,16 @@ internal interface ILanguageBackend
     /// non-fatal: they only suppress state publication.
     /// </summary>
     BackendProject? OpenProject(DocumentUri document);
+
+    /// <summary>
+    /// Opens a project and preserves the reason when discovery or loading fails.
+    /// Duplicate editor notifications are handled by the document store, not here.
+    /// </summary>
+    BackendProject? OpenProject(DocumentUri document, out BackendProjectLoadFailure? failure)
+    {
+        failure = null;
+        return OpenProject(document);
+    }
     /// <summary>
     /// Resolves <paramref name="document"/> inside the project.
     /// </summary>

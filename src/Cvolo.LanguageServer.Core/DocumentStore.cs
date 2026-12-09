@@ -116,6 +116,16 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
     /// </summary>
     public DocumentState? Open(DocumentUri uri, string languageId, int version, string? text)
     {
+        return Open(uri, languageId, version, text, out _);
+    }
+
+    /// <summary>
+    /// Returns the backend load failure separately from duplicate opens, which
+    /// must not replace diagnostics for an already synchronized document.
+    /// </summary>
+    public DocumentState? Open(DocumentUri uri, string languageId, int version, string? text, out BackendProjectLoadFailure? failure)
+    {
+        failure = null;
         var stopwatch = Stopwatch.StartNew();
         var gate = _gates.GetOrAdd(uri, static _ => new object());
         lock (gate)
@@ -133,15 +143,17 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
                 }
             }
 
-            BackendProject? project = backend.OpenProject(uri);
+            BackendProject? project = backend.OpenProject(uri, out failure);
             if (project is null)
             {
+                failure ??= new BackendProjectLoadFailure(uri.LocalPath, "No backend project could be opened.");
                 _logger.Write(CoreLogLevel.Warning, $"No backend project for '{uri}'; didOpen suppressed.");
                 return null;
             }
 
             if (!backend.TryResolveDocument(project, uri, out BackendDocumentHandle? handle))
             {
+                failure = new BackendProjectLoadFailure(uri.LocalPath, "The document could not be resolved in its project.");
                 _logger.Write(CoreLogLevel.Error, $"Backend could not resolve '{uri}' in its project; didOpen suppressed.");
                 return null;
             }

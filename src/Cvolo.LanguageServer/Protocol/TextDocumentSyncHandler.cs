@@ -37,6 +37,10 @@ internal sealed class TextDocumentSyncHandler(
     private DiagnosticPublisher? _publisher;
     private DiagnosticScheduler? _scheduler;
 
+    // Failed opens are not semantic document entries. Retain their diagnostics
+    // until close or a successful reopen; ordered input dispatch owns this map.
+    private readonly Dictionary<DocumentUri, BackendProjectLoadFailure> _failedOpens = new(DocumentUriPathComparer.Instance);
+
     /// <summary>
     /// Guards publication of the members below. Notifications are dispatched on their own threads,
     /// so a didOpen and a concurrent request can both reach a member for the first time at once.
@@ -125,11 +129,26 @@ internal sealed class TextDocumentSyncHandler(
             logger.Debug($"didOpen for '{documentUri}' reports languageId '{item.LanguageId}' (expected '{CvoloLanguageId}').");
         }
 
-        if (Store.Open(documentUri, item.LanguageId, item.Version, item.Text) is null)
+        if (Store.Open(documentUri, item.LanguageId, item.Version, item.Text, out BackendProjectLoadFailure? failure) is null)
         {
             logger.Warning($"[diag] didOpen for '{documentUri}' was rejected; diagnostics not scheduled.");
+            if (failure is not null)
+            {
+                var alreadyReported = _failedOpens.Values.Contains(failure);
+                _failedOpens[documentUri] = failure;
+                Publisher.PublishProjectLoadFailure(documentUri, failure);
+                if (!alreadyReported)
+                {
+                    diagnostics.ShowError($"Cvolo project '{failure.Root}' could not be opened. Semantic features are unavailable. {failure.Message}");
+                }
+            }
+
             return InputDisposition.Rejected;
         }
+
+        if (_failedOpens.Remove(documentUri))
+            Publisher.PublishEmpty(documentUri);
+
         LogTiming("didOpen/store", stopwatch, documentUri, 100);
 
         if (!Store.TryGetProject(documentUri, out BackendProject? project))
@@ -215,6 +234,12 @@ internal sealed class TextDocumentSyncHandler(
         BackendProject? project = Store.Close(documentUri);
         if (project is null)
         {
+            if (_failedOpens.Remove(documentUri))
+            {
+                Publisher.PublishEmpty(documentUri);
+                return InputDisposition.Applied;
+            }
+
             logger.Debug($"[diag] didClose for '{documentUri}' ignored; document was not open.");
             return InputDisposition.Rejected;
         }

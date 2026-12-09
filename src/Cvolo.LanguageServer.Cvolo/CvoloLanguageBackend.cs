@@ -43,6 +43,12 @@ internal sealed partial class CvoloLanguageBackend(
 
     public BackendProject? OpenProject(DocumentUri document)
     {
+        return OpenProject(document, out _);
+    }
+
+    public BackendProject? OpenProject(DocumentUri document, out BackendProjectLoadFailure? failure)
+    {
+        failure = null;
         var stopwatch = Stopwatch.StartNew();
         var boundary = SelectBoundary(document.LocalPath);
         ProjectDiscoveryResult discovery = ProjectDiscovery.FindProject(document.LocalPath, boundary);
@@ -55,12 +61,15 @@ internal sealed partial class CvoloLanguageBackend(
 
         if (discovery.Status == ProjectDiscoveryStatus.AmbiguousProject)
         {
-            _logger.Write(CoreLogLevel.Warning, $"Ambiguous project for '{document}': '{discovery.ProjectDirectory}' contains more than one .cvlproj.");
+            var message = $"'{discovery.ProjectDirectory}' contains more than one .cvlproj. Select an unambiguous project directory.";
+            failure = new BackendProjectLoadFailure(discovery.ProjectDirectory ?? document.LocalPath, message);
+            _logger.Write(CoreLogLevel.Warning, $"Ambiguous project for '{document}': {message}");
             return null;
         }
 
         if (discovery.ProjectDirectory is null)
         {
+            failure = new BackendProjectLoadFailure(document.LocalPath, "No filesystem root could be selected.");
             _logger.Write(CoreLogLevel.Warning, $"No filesystem root could be selected for '{document}'.");
             return null;
         }
@@ -84,6 +93,18 @@ internal sealed partial class CvoloLanguageBackend(
         {
             var mode = discovery.Status == ProjectDiscoveryStatus.LooseWorkspace ? "loose workspace" : "Cvolo project";
             _logger.Write(CoreLogLevel.Error, $"Opening {mode} '{root}' failed: {ex.Message}");
+            // Tooling exposes the exception message across its public boundary.
+            // Preserve a compiler diagnostic prefix without referencing packaging internals.
+            var separator = ex.Message.IndexOf(':');
+            string? code = null;
+            if (separator > 0)
+            {
+                var prefix = ex.Message[..separator];
+                if (System.Text.RegularExpressions.Regex.IsMatch(prefix, @"^CVL[A-Z]*[0-9]{4}$"))
+                    code = prefix;
+            }
+
+            failure = new BackendProjectLoadFailure(root, ex.Message, code);
             return null;
         }
     }

@@ -1,3 +1,4 @@
+using Cvolo.LanguageServer.Core.Backend;
 using Cvolo.LanguageServer.Core.Diagnostics;
 using Cvolo.LanguageServer.Core.Documents;
 using Cvolo.LanguageServer.Logging;
@@ -74,6 +75,23 @@ internal sealed class DiagnosticPublisher(ILspLogger logger, DiagnosticSink sink
         }
 
         return payloads;
+    }
+
+    /// <summary>
+    /// Publishes a project-load error without a semantic snapshot. The zero-width
+    /// start range does not attribute the failure to any source token, and the
+    /// unversioned diagnostic remains valid while the rejected document is edited.
+    /// </summary>
+    public void PublishProjectLoadFailure(DocumentUri uri, BackendProjectLoadFailure failure)
+    {
+        var range = new LspRange
+        {
+            Start = new Position { Line = 0, Character = 0 },
+            End = new Position { Line = 0, Character = 0 },
+        };
+        var message = $"Cvolo project could not be opened. Semantic features are unavailable. {failure.Message}";
+        var diagnostic = new DiagnosticPayload(range, DiagnosticSeverity.Error, failure.Code, SourceName, message, null);
+        sink.Publish(new PublishDiagnosticsPayload(ToUri(uri), null, [diagnostic]));
     }
 
     public void PublishEmpty(IReadOnlyList<DiagnosticPublishTarget> targets)
