@@ -564,6 +564,21 @@ internal sealed partial class CvoloLanguageBackend(
             DocumentUri documentUri = ToDocumentUri(document.FilePath);
             texts[documentUri] = document.Text.ToString();
 
+#if CVOLO_PARTIAL_PACKAGE_ANALYSIS
+            // Package failures belong to this immutable generation, not to a
+            // source token. Publish them together with the ordinary diagnostics
+            // so subsequent edits cannot accidentally clear the project error.
+            foreach (ToolingPackageFailure failure in toolingSnapshot.PackageFailures)
+            {
+                diagnostics.Add(new BackendDiagnostic(
+                    BackendDiagnosticSeverity.Error,
+                    failure.Code ?? "package-dependency",
+                    $"Partial semantic analysis: {failure.Message}",
+                    new BackendDiagnosticLocation(documentUri, new CoreTextSpan(0, 0), null),
+                    []));
+            }
+#endif
+
             foreach (Diagnostic diagnostic in document.GetDiagnostics())
             {
                 if (!TryMapLocation(toolingSnapshot, diagnostic.Location, texts, out BackendDiagnosticLocation? location))
@@ -646,7 +661,11 @@ internal sealed partial class CvoloLanguageBackend(
         var workspace = CvoloWorkspace.Create();
         var project = looseWorkspace
             ? workspace.OpenProject(semanticRoot, _libraryPaths)
+#if CVOLO_PARTIAL_PACKAGE_ANALYSIS
+            : workspace.OpenProjectForAnalysis(semanticRoot);
+#else
             : workspace.OpenProject(semanticRoot);
+#endif
         _logger.Write(
             CoreLogLevel.Info,
             looseWorkspace
@@ -1060,6 +1079,10 @@ internal sealed partial class CvoloLanguageBackend(
     public BackendCodeFixResult GetCodeFixes(BackendSnapshot snapshot, BackendDocumentHandle document, CoreTextSpan range)
     {
         var toolingSnapshot = ((ToolingBackendSnapshot)snapshot).Snapshot;
+#if CVOLO_PARTIAL_PACKAGE_ANALYSIS
+        if (toolingSnapshot.IsPartial)
+            return new BackendCodeFixResult([]);
+#endif
         var documentId = ((CvoloDocumentHandle)document).DocumentId;
 
         if (!toolingSnapshot.TryGetDocument(documentId, out DocumentSnapshot? toolingDocument))
@@ -1114,6 +1137,10 @@ internal sealed partial class CvoloLanguageBackend(
     public BackendCodeFixResolution ResolveCodeFix(BackendSnapshot snapshot, BackendCodeFixHandle fix)
     {
         var toolingSnapshot = ((ToolingBackendSnapshot)snapshot).Snapshot;
+#if CVOLO_PARTIAL_PACKAGE_ANALYSIS
+        if (toolingSnapshot.IsPartial)
+            return new BackendCodeFixFailure("Code fixes require a complete package dependency graph. Resolve the project package errors first.");
+#endif
         if (fix is not CvoloCodeFixHandle handle || !ReferenceEquals(handle.Snapshot, toolingSnapshot))
             return new BackendCodeFixFailure("The code fix is not available for this project state.");
 

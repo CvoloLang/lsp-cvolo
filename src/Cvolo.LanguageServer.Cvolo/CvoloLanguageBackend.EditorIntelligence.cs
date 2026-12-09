@@ -128,7 +128,13 @@ internal sealed partial class CvoloLanguageBackend
                 }
             }
 
-            mapped.Add(new BackendCodeLensInfo(range, kind.Value, lens.Title, command, fieldLayout));
+            var title = lens.Title;
+#if CVOLO_PARTIAL_PACKAGE_ANALYSIS
+            // Do not represent a count from an incomplete graph as exhaustive.
+            if (((ToolingBackendSnapshot)snapshot).Snapshot.IsPartial && kind == BackendCodeLensKind.References)
+                title += " (partial)";
+#endif
+            mapped.Add(new BackendCodeLensInfo(range, kind.Value, title, command, fieldLayout));
         }
 
         LogTiming("GetCodeLenses", stopwatch, $"file='{toolingDocument.FilePath}', rawLenses={lenses.Count}, lenses={mapped.Count}, textLength={textLength}", 0);

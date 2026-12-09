@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 env:
-  # Fully tested compiler revision containing the editor recovery fixes.
-  CVOLO_CANDIDATE_COMMIT: fa2800667bafc4944fe106d6868241db134a0c05
+  # Candidate revision including the partial-analysis snapshot API.
+  CVOLO_CANDIDATE_COMMIT: 510bc1a70113516f2070fa9da067b42933a80278
 
 jobs:
   integration:
@@ -43,6 +43,7 @@ jobs:
           -CompilerSource ".dev-compiler"
           -ExpectedCommit "$env:CVOLO_CANDIDATE_COMMIT"
           -ExpectedTargetFramework "net11.0"
+          -EnablePartialPackageAnalysis
 
       - name: Restore server (locked)
         run: dotnet restore src/Cvolo.LanguageServer.slnx --locked-mode -p:ContinuousIntegrationBuild=true
