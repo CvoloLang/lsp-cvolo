@@ -1,4 +1,4 @@
-name: Development Tooling compatibility
+name: Development Tooling integration
 
 # Candidate-only validation. Published Tooling pins and release jobs are unchanged.
 on:
@@ -10,27 +10,20 @@ permissions:
   contents: read
 
 env:
-  # Explicit graph-wide framework selection; includes all editor recovery fixes.
-  CVOLO_CANDIDATE_COMMIT: f20f4e46af30f3c22d57b5d54ef1479e03adf34b
-  CVOLO_CANDIDATE_FRAMEWORK: net10.0
+  # Fully tested compiler revision containing the editor recovery fixes.
+  CVOLO_CANDIDATE_COMMIT: 7516794cfc987d1f23b5800c79aef63799d01653
 
 jobs:
-  compatibility:
-    name: ${{ matrix.os }} / net10.0
+  integration:
+    name: ${{ matrix.os }} / net11.0
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-    defaults:
-      run:
-        working-directory: lsp
     steps:
-      # Sibling checkouts keep LSP's .NET 10 global.json out of compiler SDK resolution.
       - uses: actions/checkout@v4
-        with:
-          path: lsp
 
       - uses: actions/checkout@v4
         with:
@@ -41,37 +34,15 @@ jobs:
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: |
-            10.0.x
-            11.0.x
+          dotnet-version: '11.0.x'
 
-      - name: Verify independent SDK selection
-        shell: pwsh
-        run: |
-          $serverSdk = (& dotnet --version).Trim()
-          if ($LASTEXITCODE -ne 0 -or $serverSdk -notmatch '^10\.') {
-            throw "Expected .NET 10 SDK for LSP, got $serverSdk"
-          }
-          Push-Location -LiteralPath ../.dev-compiler
-          try {
-            $compilerSdk = (& dotnet --version).Trim()
-            if ($LASTEXITCODE -ne 0 -or $compilerSdk -notmatch '^11\.') {
-              throw "Expected .NET 11 SDK for compiler, got $compilerSdk"
-            }
-            Write-Host "Compiler SDK: $compilerSdk; LSP SDK: $serverSdk"
-          }
-          finally {
-            Pop-Location
-          }
-
-      - name: Build candidate Tooling for the existing server framework
+      - name: Build and verify candidate Tooling
         shell: pwsh
         run: >
           ./build/use-development-tooling.ps1
-          -CompilerSource "../.dev-compiler"
+          -CompilerSource ".dev-compiler"
           -ExpectedCommit "$env:CVOLO_CANDIDATE_COMMIT"
-          -TargetFramework "$env:CVOLO_CANDIDATE_FRAMEWORK"
-          -LanguageVersion "preview"
+          -ExpectedTargetFramework "net11.0"
 
       - name: Restore server (locked)
         run: dotnet restore src/Cvolo.LanguageServer.slnx --locked-mode -p:ContinuousIntegrationBuild=true
@@ -85,6 +56,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: development-tooling-${{ matrix.os }}
-          path: lsp/artifacts/tooling/development-pinned/**
+          path: artifacts/tooling/development-pinned/**
           if-no-files-found: error
           retention-days: 7

@@ -26,7 +26,7 @@ jobs:
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
 
       - name: Validate release tag matches Version
         if: startsWith(github.ref, 'refs/tags/')
@@ -50,7 +50,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: IgorShaposhnikov/Cvolo
-          ref: b40db412215c3466807d3b03dba4f53b4334e406
+          ref: 7516794cfc987d1f23b5800c79aef63799d01653
           path: .dev-compiler
           persist-credentials: false
 
@@ -60,7 +60,8 @@ jobs:
         run: >
           ./build/use-development-tooling.ps1
           -CompilerSource ".dev-compiler"
-          -ExpectedCommit "b40db412215c3466807d3b03dba4f53b4334e406"
+          -ExpectedCommit "7516794cfc987d1f23b5800c79aef63799d01653"
+          -ExpectedTargetFramework "net11.0"
 
       - name: Fetch pinned release Tooling
         if: "!startsWith(github.ref, 'refs/heads/develop/') && !startsWith(github.base_ref, 'develop/')"

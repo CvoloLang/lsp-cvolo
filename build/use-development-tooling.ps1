@@ -4,8 +4,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$CompilerSource,
     [Parameter(Mandatory = $true)][string]$ExpectedCommit,
-    [string]$TargetFramework,
-    [string]$LanguageVersion
+    [string]$ExpectedTargetFramework
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -22,24 +21,14 @@ if ($LASTEXITCODE -ne 0 -or $actualCommit -ne $ExpectedCommit) {
 $version = (Get-Content (Join-Path $root 'tooling.version') -Raw).Trim()
 $compatibility = (Get-Content (Join-Path $root 'compiler-compatibility.version') -Raw).Trim()
 $outputDir = (Join-Path $root 'artifacts/tooling/development-pinned') + [System.IO.Path]::DirectorySeparatorChar
-# TargetFramework is negotiated separately for project references by MSBuild.
-# Pass the compiler's graph-wide framework selector instead; the manifest
-# check below rejects a checkout that does not support this option.
-$frameworkArgs = @()
-if ($TargetFramework) {
-    $frameworkArgs += "-p:CvoloTargetFramework=$TargetFramework"
-}
-if ($LanguageVersion) {
-    $frameworkArgs += "-p:LangVersion=$LanguageVersion"
-}
 # SDK resolution must follow the compiler checkout, not the LSP global.json.
 Push-Location -LiteralPath $source
 try {
     & dotnet --version
     if ($LASTEXITCODE -ne 0) { throw 'Compiler SDK resolution failed' }
-    & dotnet restore $project --nologo @frameworkArgs
+    & dotnet restore $project --nologo
     if ($LASTEXITCODE -ne 0) { throw 'Tooling restore failed' }
-    & dotnet build $project -c Release --no-restore --nologo "-p:ToolingArtifactDir=$outputDir" "-p:ToolingCommit=$ExpectedCommit" @frameworkArgs
+    & dotnet build $project -c Release --no-restore --nologo "-p:ToolingArtifactDir=$outputDir" "-p:ToolingCommit=$ExpectedCommit"
     if ($LASTEXITCODE -ne 0) { throw 'Tooling build failed' }
 }
 finally {
@@ -56,8 +45,8 @@ if ($m.Commit -ne $ExpectedCommit -or $m.ToolingVersion -ne $version -or
     $m.CompilerCompatibilityLine -ne $compatibility -or $null -ne $m.RuntimeIdentifier) {
     throw 'Development Tooling manifest provenance/version mismatch'
 }
-if ($TargetFramework -and $m.TargetFramework -ne $TargetFramework) {
-    throw "Development Tooling target framework mismatch: expected $TargetFramework, got $($m.TargetFramework)"
+if ($ExpectedTargetFramework -and $m.TargetFramework -ne $ExpectedTargetFramework) {
+    throw "Development Tooling target framework mismatch: expected $ExpectedTargetFramework, got $($m.TargetFramework)"
 }
 $entries = @(Get-Content $sums | Where-Object { $_ -ne '' })
 foreach ($entry in $entries) {
