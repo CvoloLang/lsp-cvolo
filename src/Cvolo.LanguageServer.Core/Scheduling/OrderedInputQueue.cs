@@ -205,6 +205,9 @@ public sealed class OrderedInputQueue : IInputBarrier
                 ReleaseSatisfiedWaiters();
             }
         }
+
+        // Rejecting an unattached head can unblock a later attached entry.
+        ApplyAttachedHead();
     }
 
     /// <summary>
@@ -296,7 +299,9 @@ public sealed class OrderedInputQueue : IInputBarrier
             _barrierTimeouts++;
         }
 
-        waiter.Registration.Dispose();
+        // A zero-duration timeout can execute synchronously inside the registration
+        // gate. Never wait for a concurrent cancellation callback that needs that gate.
+        waiter.Registration.Unregister();
         waiter.Completion.TrySetResult(BarrierOutcome.TimedOut);
     }
 
