@@ -23,8 +23,14 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: lsp
     steps:
+      # Sibling checkouts keep LSP's .NET 10 global.json out of compiler SDK resolution.
       - uses: actions/checkout@v4
+        with:
+          path: lsp
 
       - uses: actions/checkout@v4
         with:
@@ -35,15 +41,37 @@ jobs:
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: |
+            10.0.x
+            11.0.x
+
+      - name: Verify independent SDK selection
+        shell: pwsh
+        run: |
+          $serverSdk = (& dotnet --version).Trim()
+          if ($LASTEXITCODE -ne 0 -or $serverSdk -notmatch '^10\.') {
+            throw "Expected .NET 10 SDK for LSP, got $serverSdk"
+          }
+          Push-Location -LiteralPath ../.dev-compiler
+          try {
+            $compilerSdk = (& dotnet --version).Trim()
+            if ($LASTEXITCODE -ne 0 -or $compilerSdk -notmatch '^11\.') {
+              throw "Expected .NET 11 SDK for compiler, got $compilerSdk"
+            }
+            Write-Host "Compiler SDK: $compilerSdk; LSP SDK: $serverSdk"
+          }
+          finally {
+            Pop-Location
+          }
 
       - name: Build candidate Tooling for the existing server framework
         shell: pwsh
         run: >
           ./build/use-development-tooling.ps1
-          -CompilerSource ".dev-compiler"
+          -CompilerSource "../.dev-compiler"
           -ExpectedCommit "$env:CVOLO_CANDIDATE_COMMIT"
           -TargetFramework "$env:CVOLO_CANDIDATE_FRAMEWORK"
+          -LanguageVersion "preview"
 
       - name: Restore server (locked)
         run: dotnet restore src/Cvolo.LanguageServer.slnx --locked-mode -p:ContinuousIntegrationBuild=true
@@ -57,6 +85,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: development-tooling-${{ matrix.os }}
-          path: artifacts/tooling/development-pinned/**
+          path: lsp/artifacts/tooling/development-pinned/**
           if-no-files-found: error
           retention-days: 7

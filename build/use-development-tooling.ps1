@@ -4,7 +4,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$CompilerSource,
     [Parameter(Mandatory = $true)][string]$ExpectedCommit,
-    [string]$TargetFramework
+    [string]$TargetFramework,
+    [string]$LanguageVersion
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -28,10 +29,22 @@ $frameworkArgs = @()
 if ($TargetFramework) {
     $frameworkArgs += "-p:CvoloTargetFramework=$TargetFramework"
 }
-& dotnet restore $project --nologo @frameworkArgs
-if ($LASTEXITCODE -ne 0) { throw 'Tooling restore failed' }
-& dotnet build $project -c Release --no-restore --nologo "-p:ToolingArtifactDir=$outputDir" "-p:ToolingCommit=$ExpectedCommit" @frameworkArgs
-if ($LASTEXITCODE -ne 0) { throw 'Tooling build failed' }
+if ($LanguageVersion) {
+    $frameworkArgs += "-p:LangVersion=$LanguageVersion"
+}
+# SDK resolution must follow the compiler checkout, not the LSP global.json.
+Push-Location -LiteralPath $source
+try {
+    & dotnet --version
+    if ($LASTEXITCODE -ne 0) { throw 'Compiler SDK resolution failed' }
+    & dotnet restore $project --nologo @frameworkArgs
+    if ($LASTEXITCODE -ne 0) { throw 'Tooling restore failed' }
+    & dotnet build $project -c Release --no-restore --nologo "-p:ToolingArtifactDir=$outputDir" "-p:ToolingCommit=$ExpectedCommit" @frameworkArgs
+    if ($LASTEXITCODE -ne 0) { throw 'Tooling build failed' }
+}
+finally {
+    Pop-Location
+}
 $manifestPath = Join-Path $outputDir 'tooling.manifest.json'
 $dll = Join-Path $outputDir 'Cvolo.Compiler.Tooling.dll'
 $sums = Join-Path $outputDir 'SHA256SUMS.txt'
