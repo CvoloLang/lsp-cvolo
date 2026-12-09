@@ -33,6 +33,7 @@ internal sealed class GenerationAnalysisRegistry(ServerMetrics? metrics)
     private (ProjectSnapshot Snapshot, long Generation)? _latest;
     private Task? _worker;
     private long _lastReadyGeneration = -1;
+    private long _lastRequestedGeneration = -1;
 
     /// <summary>
     /// Set by tests to remove the coalescing delay. Production keeps a short
@@ -56,11 +57,12 @@ internal sealed class GenerationAnalysisRegistry(ServerMetrics? metrics)
     {
         lock (_sync)
         {
-            if (_latest is { } pending && pending.Generation >= generation)
-            {
+            // The watermark also covers in-flight and completed work, not just _latest.
+            // A late request must never enqueue an older or already requested generation.
+            if (generation <= _lastRequestedGeneration)
                 return;
-            }
 
+            _lastRequestedGeneration = generation;
             _latest = (snapshot, generation);
 
             if (_worker is { IsCompleted: false })
@@ -118,7 +120,7 @@ internal sealed class GenerationAnalysisRegistry(ServerMetrics? metrics)
             _metrics?.RecordAnalysisRunStarted();
             try
             {
-                await Task.Run(() => PrepareAnalysisIfAvailable(work.Snapshot)).ConfigureAwait(false);
+                work.Snapshot.PrepareAnalysisV1();
             }
             catch (Exception)
             {
@@ -140,11 +142,5 @@ internal sealed class GenerationAnalysisRegistry(ServerMetrics? metrics)
 
             _metrics?.RecordAnalysisRunCompleted();
         }
-    }
-
-    private static void PrepareAnalysisIfAvailable(ProjectSnapshot snapshot)
-    {
-        var method = typeof(ProjectSnapshot).GetMethod("PrepareAnalysisV1", Type.EmptyTypes);
-        method?.Invoke(snapshot, null);
     }
 }

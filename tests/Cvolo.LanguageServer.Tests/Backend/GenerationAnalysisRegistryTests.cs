@@ -1,5 +1,6 @@
 using Cvolo.Compiler.Tooling;
 using Cvolo.LanguageServer.Cvolo;
+using Cvolo.LanguageServer.Core.Instrumentation;
 using Cvolo.LanguageServer.Tests.TestSupport;
 using Xunit;
 
@@ -59,6 +60,30 @@ public class GenerationAnalysisRegistryTests : IDisposable
         Assert.True(registry.IsReady(3));
         Assert.False(registry.IsReady(1));
         Assert.False(registry.IsReady(2));
+    }
+
+    [Fact]
+    public async Task LateRequests_DoNotRequeueCompletedOrOlderGenerations()
+    {
+        var metrics = new ServerMetrics();
+        var registry = new GenerationAnalysisRegistry(metrics) { QuietPeriod = TimeSpan.Zero };
+        ProjectSnapshot snapshot = OpenSnapshot();
+
+        registry.Request(snapshot, 3);
+        await WaitUntilAsync(() => metrics.AnalysisRunsCompleted == 1).ConfigureAwait(false);
+
+        registry.Request(snapshot, 3);
+        registry.Request(snapshot, 2);
+        registry.Request(snapshot, 4);
+        await WaitUntilAsync(() => registry.IsReady(4) && metrics.AnalysisRunsCompleted >= 2).ConfigureAwait(false);
+
+        Assert.False(registry.IsReady(2));
+        Assert.True(registry.IsReady(3));
+        Assert.True(registry.IsReady(4));
+        Assert.Equal(4, registry.LastReadyGeneration);
+        Assert.Equal(2, metrics.AnalysisRunsStarted);
+        Assert.Equal(2, metrics.AnalysisRunsCompleted);
+        Assert.Equal(0, metrics.AnalysisRunsFailed);
     }
 
     [Fact]
