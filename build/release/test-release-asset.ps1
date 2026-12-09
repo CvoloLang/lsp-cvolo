@@ -264,7 +264,10 @@ try {
     $feed = Join-Path $packageWorkspace 'feed'
     $consumer = Join-Path $packageWorkspace 'consumer'
     New-Item -ItemType Directory -Force -Path $feed, $consumer, $nativeExtraction | Out-Null
-    dotnet run --project $fixtureProject -c Release "-p:ToolingDir=$toolingPath" -p:ContinuousIntegrationBuild=false -- $feed
+    $fixtureOutput = Join-Path $packageWorkspace 'fixture-output'
+    dotnet build $fixtureProject -c Release -o $fixtureOutput "-p:ToolingDir=$toolingPath" -p:ContinuousIntegrationBuild=false
+    if ($LASTEXITCODE -ne 0) { throw "Signed package fixture build failed: $LASTEXITCODE" }
+    dotnet (Join-Path $fixtureOutput 'PackageFixture.dll') $feed
     if ($LASTEXITCODE -ne 0) { throw "Signed package fixture generation failed: $LASTEXITCODE" }
 
     $fixture = Get-Content -LiteralPath (Join-Path $feed 'fixture.json') -Raw | ConvertFrom-Json
@@ -413,7 +416,7 @@ int Main()
 
     # Verify the embedded library against the fixture producer's independent
     # NuGet asset, including on hosts with a system libsodium present.
-    $referenceDir = Join-Path (Split-Path -Parent $fixtureProject) "bin/Release/net10.0/runtimes/$Rid/native"
+    $referenceDir = Join-Path $fixtureOutput "runtimes/$Rid/native"
     $referenceNative = @(Get-ChildItem -LiteralPath $referenceDir -File | Where-Object { $_.Name -like 'libsodium*' })
     if ($referenceNative.Count -eq 0) { throw "NuGet fixture has no native libsodium for $Rid." }
     foreach ($reference in $referenceNative) {
