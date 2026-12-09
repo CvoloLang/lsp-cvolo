@@ -376,6 +376,20 @@ internal sealed partial class CvoloLanguageBackend(
     public BackendSnapshot SynchronizeClosedDocuments(BackendProject project, IReadOnlyList<BackendDocumentHandle> openDocuments)
     {
         var session = (CvoloProjectSession)project;
+        lock (session.Gate)
+        {
+            var baseline = CaptureCurrentSnapshot(project);
+            var candidate = StageClosedDocumentSynchronization(project, baseline, openDocuments);
+            if (!CommitClosedDocumentSynchronization(project, baseline, candidate, openDocuments, out var snapshot))
+                throw new InvalidOperationException("Closed-document refresh lost its serialized base snapshot.");
+
+            return snapshot;
+        }
+    }
+
+    public BackendSnapshot StageClosedDocumentSynchronization(BackendProject project, BackendSnapshot baseline, IReadOnlyList<BackendDocumentHandle> openDocuments)
+    {
+        var session = (CvoloProjectSession)project;
         var openIds = openDocuments
             .OfType<CvoloDocumentHandle>()
             .Select(handle => handle.DocumentId)
@@ -383,8 +397,12 @@ internal sealed partial class CvoloLanguageBackend(
 
         lock (session.Gate)
         {
+            if (!IsCurrentSnapshot(project, baseline))
+                return baseline;
+
             ProjectSnapshot current = session.Current;
             var changes = new Dictionary<DocumentId, SourceText>();
+            var diskBaselines = new Dictionary<DocumentId, SourceText>();
 
             foreach (DocumentId documentId in current.DocumentIds)
             {
@@ -412,13 +430,13 @@ internal sealed partial class CvoloLanguageBackend(
                 }
 
                 var source = SourceText.From(diskText);
-                session.SetDiskBaseline(documentId, source);
+                diskBaselines[documentId] = source;
                 if (!string.Equals(document.Text.ToString(), diskText, StringComparison.Ordinal))
                     changes.Add(documentId, source);
             }
 
             if (changes.Count == 0)
-                return new ToolingBackendSnapshot(current, session.Generation);
+                return new ToolingBackendSnapshot(current, session.Generation, closedBaselines: diskBaselines);
 
             // A closed-file edit can change the resolved SDK closure just like an editor edit.
             // Ask Tooling to resolve the whole universe once, with every open overlay intact.
@@ -438,8 +456,7 @@ internal sealed partial class CvoloLanguageBackend(
                 try
                 {
                     CvoloProject advanced = session.Project.Advance(overrides);
-                    session.Advance(advanced.InitialSnapshot, advanced);
-                    return new ToolingBackendSnapshot(session.Current, session.Generation);
+                    return new ToolingBackendSnapshot(advanced.InitialSnapshot, session.Generation + 1, advanced, closedBaselines: diskBaselines);
                 }
                 catch (Exception ex)
                 {
@@ -453,8 +470,38 @@ internal sealed partial class CvoloLanguageBackend(
                 next = next.WithDocument(documentId, source);
             }
 
-            session.Advance(next);
-            return new ToolingBackendSnapshot(session.Current, session.Generation);
+            return new ToolingBackendSnapshot(next, session.Generation + 1, closedBaselines: diskBaselines);
+        }
+    }
+
+    public bool CommitClosedDocumentSynchronization(BackendProject project, BackendSnapshot baseline, BackendSnapshot candidate, IReadOnlyList<BackendDocumentHandle> openDocuments, out BackendSnapshot snapshot)
+    {
+        var session = (CvoloProjectSession)project;
+        var staged = (ToolingBackendSnapshot)candidate;
+
+        lock (session.Gate)
+        {
+            snapshot = baseline;
+            if (!IsCurrentSnapshot(project, baseline))
+                return false;
+
+            if (staged.ClosedBaselines is not { } diskBaselines)
+                return false;
+
+            if (staged.Generation != session.Generation + 1
+                && (staged.Generation != session.Generation || !ReferenceEquals(staged.Snapshot, session.Current)))
+            {
+                return false;
+            }
+
+            foreach (var (documentId, source) in diskBaselines)
+                session.SetDiskBaseline(documentId, source);
+
+            if (staged.Generation != session.Generation)
+                session.CommitStaged(staged.Snapshot, staged.Generation, staged.AdvancedProject);
+
+            snapshot = CaptureCurrentSnapshot(project);
+            return true;
         }
     }
 
@@ -1349,7 +1396,7 @@ internal sealed class CvoloDocumentHandle(DocumentId documentId, string? filePat
     public string? FilePath { get; } = filePath;
 }
 
-internal sealed class ToolingBackendSnapshot(ProjectSnapshot snapshot, long generation, CvoloProject? advancedProject = null, SourceText? restoredBaseline = null, (string Path, string Text)? editorOverlay = null, bool clearsEditorOverlay = false) : BackendSnapshot
+internal sealed class ToolingBackendSnapshot(ProjectSnapshot snapshot, long generation, CvoloProject? advancedProject = null, SourceText? restoredBaseline = null, (string Path, string Text)? editorOverlay = null, bool clearsEditorOverlay = false, IReadOnlyDictionary<DocumentId, SourceText>? closedBaselines = null) : BackendSnapshot
 {
     public ProjectSnapshot Snapshot { get; } = snapshot;
 
@@ -1368,6 +1415,11 @@ internal sealed class ToolingBackendSnapshot(ProjectSnapshot snapshot, long gene
     public (string Path, string Text)? EditorOverlay { get; } = editorOverlay;
 
     public bool ClearsEditorOverlay { get; } = clearsEditorOverlay;
+
+    /// <summary>
+    /// Disk observations from a staged closed-file refresh, applied only on commit.
+    /// </summary>
+    public IReadOnlyDictionary<DocumentId, SourceText>? ClosedBaselines { get; } = closedBaselines;
 }
 
 /// <summary>

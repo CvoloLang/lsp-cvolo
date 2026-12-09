@@ -105,6 +105,28 @@ internal interface ILanguageBackend
     /// </summary>
     BackendSnapshot SynchronizeClosedDocuments(BackendProject project, IReadOnlyList<BackendDocumentHandle> openDocuments)
         => CaptureCurrentSnapshot(project);
+
+    /// <summary>
+    /// Prepares a closed-document refresh against the captured project and editor membership.
+    /// Must not publish or mutate the committed baseline. Legacy backends defer their work to commit.
+    /// </summary>
+    BackendSnapshot StageClosedDocumentSynchronization(BackendProject project, BackendSnapshot baseline, IReadOnlyList<BackendDocumentHandle> openDocuments)
+        => baseline;
+
+    /// <summary>
+    /// Publishes a prepared refresh only if its base snapshot is still current.
+    /// The caller also validates the captured editor membership before invoking this method.
+    /// </summary>
+    bool CommitClosedDocumentSynchronization(BackendProject project, BackendSnapshot baseline, BackendSnapshot candidate, IReadOnlyList<BackendDocumentHandle> openDocuments, out BackendSnapshot snapshot)
+    {
+        snapshot = baseline;
+        if (!IsCurrentSnapshot(project, baseline))
+            return false;
+
+        snapshot = SynchronizeClosedDocuments(project, openDocuments);
+        return true;
+    }
+
     /// <summary>
     /// Reports whether <paramref name="snapshot"/> is still the project's
     /// current snapshot. A staged candidate sharing a generation with a different

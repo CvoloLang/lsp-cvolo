@@ -389,63 +389,98 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
     public bool TryCaptureSemanticEdit(DocumentUri uri, out SemanticEditRequestContext context)
     {
         var stopwatch = Stopwatch.StartNew();
-        using (new PublicationGateScope(_publicationGate, _metrics))
+        for (int attempt = 0; attempt < ClosedRefreshAttempts; attempt++)
         {
-            if (!_documents.TryGetValue(uri, out DocumentEntry? current))
-            {
-                context = null!;
-                return false;
-            }
+            if (!TryGetProject(uri, out var project))
+                break;
 
-            DocumentState state = current.State;
-            BackendSnapshot currentProjectSnapshot = CaptureSynchronizedSnapshot(current.Project);
-            if (!backend.IsDocumentSynchronized(currentProjectSnapshot, current.Handle, state.Text))
-            {
-                context = null!;
-                return false;
-            }
+            var refresh = PrepareClosedDocumentRefresh(project);
+            if (refresh is null)
+                break;
 
-            var semantic = new SemanticRequestContext(
-                state.Uri,
-                state.SessionId,
-                state.Version,
-                state,
-                current.Project,
-                currentProjectSnapshot);
-
-            var open = new Dictionary<DocumentUri, OpenDocumentEditState>(DocumentUriPathComparer.Instance);
-            foreach (var pair in _documents)
+            using (new PublicationGateScope(_publicationGate, _metrics))
             {
-                if (!ReferenceEquals(pair.Value.Project, current.Project))
+                if (!_documents.TryGetValue(uri, out DocumentEntry? current) || !ReferenceEquals(current.Project, project))
                     continue;
 
-                var openState = pair.Value.State;
-                if (!backend.IsDocumentSynchronized(currentProjectSnapshot, pair.Value.Handle, openState.Text))
+                if (!TryCommitClosedDocumentRefresh(project, refresh, out var currentProjectSnapshot))
                     continue;
 
-                open[openState.Uri] = new OpenDocumentEditState(
-                    openState.Uri,
-                    openState.SessionId,
-                    openState.Version,
-                    pair.Value.Handle);
-            }
+                DocumentState state = current.State;
+                if (!backend.IsDocumentSynchronized(currentProjectSnapshot, current.Handle, state.Text))
+                    break;
 
-            context = new SemanticEditRequestContext(semantic, open);
-            LogTiming("DocumentStore.TryCaptureSemanticEdit", stopwatch, $"uri='{uri}', version={state.Version}, openDocuments={open.Count}", 100);
-            return true;
+                var semantic = new SemanticRequestContext(state.Uri, state.SessionId, state.Version, state, project, currentProjectSnapshot);
+                var open = new Dictionary<DocumentUri, OpenDocumentEditState>(DocumentUriPathComparer.Instance);
+                foreach (DocumentEntry entry in refresh.Entries.Values)
+                {
+                    var openState = entry.State;
+                    if (!backend.IsDocumentSynchronized(currentProjectSnapshot, entry.Handle, openState.Text))
+                        continue;
+
+                    open[openState.Uri] = new OpenDocumentEditState(openState.Uri, openState.SessionId, openState.Version, entry.Handle);
+                }
+
+                context = new SemanticEditRequestContext(semantic, open);
+                LogTiming("DocumentStore.TryCaptureSemanticEdit", stopwatch, $"uri='{uri}', version={state.Version}, openDocuments={open.Count}", 100);
+                return true;
+            }
         }
+
+        context = null!;
+        return false;
     }
 
-    private BackendSnapshot CaptureSynchronizedSnapshot(BackendProject project)
+    private const int ClosedRefreshAttempts = 3;
+
+    /// <summary>
+    /// Captures the exact open entries and project state under the publication gate.
+    /// File reads and compiler refresh happen after releasing that gate.
+    /// </summary>
+    private ClosedDocumentRefresh? PrepareClosedDocumentRefresh(BackendProject project)
     {
         var stopwatch = Stopwatch.StartNew();
-        var openHandles = _documents.Values
-            .Where(entry => ReferenceEquals(entry.Project, project))
-            .Select(entry => entry.Handle)
-            .ToArray();
-        BackendSnapshot snapshot = backend.SynchronizeClosedDocuments(project, openHandles);
-        LogTiming("DocumentStore.CaptureSynchronizedSnapshot", stopwatch, $"openHandles={openHandles.Length}", 100);
-        return snapshot;
+        Dictionary<DocumentUri, DocumentEntry> entries;
+        BackendSnapshot baseline;
+        using (new PublicationGateScope(_publicationGate, _metrics))
+        {
+            entries = _documents.Where(pair => ReferenceEquals(pair.Value.Project, project))
+                .ToDictionary(pair => pair.Key, pair => pair.Value);
+            if (entries.Count == 0)
+                return null;
+
+            baseline = backend.CaptureCurrentSnapshot(project);
+        }
+
+        var handles = entries.Values.Select(entry => entry.Handle).ToArray();
+        BackendSnapshot candidate = backend.StageClosedDocumentSynchronization(project, baseline, handles);
+        LogTiming("DocumentStore.PrepareClosedDocumentRefresh", stopwatch, $"openHandles={handles.Length}", 100);
+        return new ClosedDocumentRefresh(entries, handles, baseline, candidate);
+    }
+
+    /// <summary>
+    /// Validates both the project generation and exact editor membership.
+    /// The caller holds the publication gate through commit and context creation.
+    /// </summary>
+    private bool TryCommitClosedDocumentRefresh(BackendProject project, ClosedDocumentRefresh refresh, out BackendSnapshot snapshot)
+    {
+        snapshot = refresh.Baseline;
+        int count = 0;
+        foreach (var pair in _documents)
+        {
+            if (!ReferenceEquals(pair.Value.Project, project))
+                continue;
+
+            if (!refresh.Entries.TryGetValue(pair.Key, out var captured) || !ReferenceEquals(captured, pair.Value))
+                return false;
+
+            count++;
+        }
+
+        if (count != refresh.Entries.Count)
+            return false;
+
+        return backend.CommitClosedDocumentSynchronization(project, refresh.Baseline, refresh.Candidate, refresh.Handles, out snapshot);
     }
 
     /// <summary>Returns the backend project hosting an open document.</summary>
@@ -469,28 +504,35 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
     public bool TryCaptureDiagnosticRun(BackendProject project, out DiagnosticRunContext context)
     {
         var stopwatch = Stopwatch.StartNew();
-        using (new PublicationGateScope(_publicationGate, _metrics))
+        for (int attempt = 0; attempt < ClosedRefreshAttempts; attempt++)
         {
-            BackendSnapshot snapshot = CaptureSynchronizedSnapshot(project);
-            var targets = new List<DiagnosticPublishTarget>();
-            foreach (var pair in _documents)
+            var refresh = PrepareClosedDocumentRefresh(project);
+            if (refresh is null)
+                break;
+
+            using (new PublicationGateScope(_publicationGate, _metrics))
             {
-                if (!ReferenceEquals(pair.Value.Project, project))
-                {
+                if (!TryCommitClosedDocumentRefresh(project, refresh, out var snapshot))
                     continue;
+
+                var targets = new List<DiagnosticPublishTarget>(refresh.Entries.Count);
+                foreach (DocumentEntry entry in refresh.Entries.Values)
+                {
+                    DocumentState state = entry.State;
+                    targets.Add(new DiagnosticPublishTarget(state.Uri, state.SessionId, state.Version, entry.Handle)
+                    {
+                        IsSynchronized = backend.IsDocumentSynchronized(snapshot, entry.Handle, state.Text),
+                    });
                 }
 
-                DocumentState state = pair.Value.State;
-                targets.Add(new DiagnosticPublishTarget(state.Uri, state.SessionId, state.Version, pair.Value.Handle)
-                {
-                    IsSynchronized = backend.IsDocumentSynchronized(snapshot, pair.Value.Handle, state.Text),
-                });
+                context = new DiagnosticRunContext(project, snapshot, targets);
+                LogTiming("DocumentStore.TryCaptureDiagnosticRun", stopwatch, $"targets={targets.Count}", 100);
+                return true;
             }
-
-            context = new DiagnosticRunContext(project, snapshot, targets);
-            LogTiming("DocumentStore.TryCaptureDiagnosticRun", stopwatch, $"targets={targets.Count}", 100);
-            return targets.Count > 0;
         }
+
+        context = null!;
+        return false;
     }
 
     /// <summary>Whether <paramref name="project"/> still has any open document.</summary>
@@ -852,4 +894,9 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
 
     /// <summary>Ties together the published state and the backend tokens that produced it.</summary>
     private sealed record DocumentEntry(DocumentState State, BackendProject Project, BackendDocumentHandle Handle);
+
+    /// <summary>
+    /// A refresh candidate tied to the open entries and project snapshot it was built from.
+    /// </summary>
+    private sealed record ClosedDocumentRefresh(Dictionary<DocumentUri, DocumentEntry> Entries, BackendDocumentHandle[] Handles, BackendSnapshot Baseline, BackendSnapshot Candidate);
 }

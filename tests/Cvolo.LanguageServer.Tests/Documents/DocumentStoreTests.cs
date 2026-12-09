@@ -480,12 +480,12 @@ public class DocumentStoreTests
         Assert.True(store.TryCaptureDiagnosticRun(context.Project, out var run));
         Assert.True(store.TryCommitDiagnostics(run, _ => { }));
 
-        Assert.Equal(7, metrics.PublicationGateHolds);
+        Assert.Equal(9, metrics.PublicationGateHolds);
 
         Assert.Null(store.Open(A, "cvolo", 1, "duplicate"));
         Assert.Null(store.ApplyChanges(A, 1, [new DocumentChange(null, "stale")]));
 
-        Assert.Equal(9, metrics.PublicationGateHolds);
+        Assert.Equal(11, metrics.PublicationGateHolds);
         Assert.True(metrics.PublicationGateHoldTotalMs >= metrics.PublicationGateHoldMaxMs);
         Assert.True(metrics.PublicationGateWaitTotalMs >= metrics.PublicationGateWaitMaxMs);
     }
@@ -510,6 +510,61 @@ public class DocumentStoreTests
         Assert.True(metrics.InteractiveQueryExecutionTotalMs >= metrics.InteractiveQueryExecutionMaxMs);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClosedRefresh_DoesNotBlockEditorAndRetriesAfterPublication(bool semanticEdit)
+    {
+        var (store, _, backend) = NewStore();
+        Assert.NotNull(store.Open(A, "cvolo", 1, "old"));
+        Assert.True(store.TryCapture(A, out var initial));
+        var staged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim(false);
+        int stages = 0;
+        backend.AfterClosedStage = () =>
+        {
+            if (Interlocked.Increment(ref stages) != 1)
+                return;
+
+            staged.TrySetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(15)))
+                throw new TimeoutException("Editor update did not finish during refresh.");
+        };
+
+        Task<BackendSnapshot> refresh = Task.Run(() =>
+        {
+            if (semanticEdit)
+            {
+                Assert.True(store.TryCaptureSemanticEdit(A, out var edit));
+                return edit.Semantic.CurrentProjectSnapshot;
+            }
+
+            Assert.True(store.TryCaptureDiagnosticRun(initial.Project, out var diagnostic));
+            return diagnostic.CurrentProjectSnapshot;
+        });
+
+        try
+        {
+            await staged.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Run(() =>
+            {
+                Assert.True(store.TryCapture(A, out var before));
+                Assert.True(store.IsCurrent(before));
+                Assert.NotNull(store.ApplyChanges(A, 2, [new DocumentChange(null, "new")]));
+            }).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        var result = Assert.IsType<FakeSnapshot>(await refresh.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal("new", result.Text);
+        Assert.Equal(2, stages);
+        Assert.True(store.IsCurrentSnapshot(initial.Project, result));
+        Assert.False(store.IsCurrent(initial));
+    }
+
     private sealed class FakeBackend : ILanguageBackend
     {
         private readonly object _gate = new();
@@ -522,6 +577,14 @@ public class DocumentStoreTests
         public int RestoreCalls { get; private set; }
 
         public Action? AfterStage { get; set; }
+
+        public Action? AfterClosedStage { get; set; }
+
+        public BackendSnapshot StageClosedDocumentSynchronization(BackendProject project, BackendSnapshot baseline, IReadOnlyList<BackendDocumentHandle> openDocuments)
+        {
+            AfterClosedStage?.Invoke();
+            return baseline;
+        }
 
         public BackendProject? OpenProject(DocumentUri document)
         {

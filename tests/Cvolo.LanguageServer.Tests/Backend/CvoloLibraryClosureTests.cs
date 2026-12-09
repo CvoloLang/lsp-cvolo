@@ -291,6 +291,40 @@ public class CvoloLibraryClosureTests : IDisposable
     }
 
     [Fact]
+    public void StagedClosedRefresh_DiscardsDiskCandidateWhenDocumentOpens()
+    {
+        using var workspace = TestWorkspace.CreateProject(["main.cvl", "helper.cvl"], file =>
+            file == "main.cvl" ? "int Main() { return 0; }\n" : "int Helper() { return 1; }\n");
+        var backend = new CvoloLanguageBackend([workspace.DirectoryPath], null, _logger);
+        var mainUri = DocumentUri.Create(workspace.PathOf("main.cvl"));
+        var helperUri = DocumentUri.Create(workspace.PathOf("helper.cvl"));
+        var session = (CvoloProjectSession)backend.OpenProject(mainUri)!;
+        var main = backend.Resolve(session, mainUri);
+        var helper = (CvoloDocumentHandle)backend.Resolve(session, helperUri);
+        var before = (ToolingBackendSnapshot)backend.CaptureCurrentSnapshot(session);
+        const string disk = "using System;\nint Helper() { Console.WriteLine(\"hi\"); return 1; }\n";
+        const string overlay = "int Helper() { return 42; }\n";
+
+        File.WriteAllText(helperUri.LocalPath, disk);
+        var candidate = (ToolingBackendSnapshot)backend.StageClosedDocumentSynchronization(session, before, [main]);
+
+        Assert.Contains(candidate.Snapshot.Documents.Values, IsConsole);
+        Assert.True(backend.IsCurrentSnapshot(session, before));
+        Assert.DoesNotContain(session.Current.Documents.Values, IsConsole);
+
+        var opened = (ToolingBackendSnapshot)backend.UpdateDocument(session, helper, overlay);
+        Assert.False(backend.CommitClosedDocumentSynchronization(session, before, candidate, [main], out _));
+        Assert.True(backend.IsCurrentSnapshot(session, opened));
+
+        var refreshed = (ToolingBackendSnapshot)backend.SynchronizeClosedDocuments(session, [main, helper]);
+        Assert.Same(opened.Snapshot, refreshed.Snapshot);
+        Assert.Equal(opened.Generation, refreshed.Generation);
+        Assert.Equal(overlay, refreshed.Snapshot.GetDocument(helper.DocumentId).Text.ToString());
+        Assert.DoesNotContain(refreshed.Snapshot.Documents.Values, IsConsole);
+        Assert.Equal(disk, File.ReadAllText(helperUri.LocalPath));
+    }
+
+    [Fact]
     public void ClosureRefresh_PreservesOtherUnsavedDocuments()
     {
         using var workspace = TestWorkspace.CreateProject(["main.cvl", "helper.cvl"], file =>
