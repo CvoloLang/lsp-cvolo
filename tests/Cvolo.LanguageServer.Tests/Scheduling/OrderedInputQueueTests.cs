@@ -83,6 +83,46 @@ public sealed class OrderedInputQueueTests
     }
 
     [Fact]
+    public async Task Barrier_ZeroTimeoutSettlesImmediately()
+    {
+        var queue = new OrderedInputQueue();
+        queue.Admit(Seq(1));
+
+        Task<BarrierOutcome> wait = queue.WaitForInputsBeforeAsync(Seq(2), TimeSpan.Zero);
+
+        Assert.Equal(BarrierOutcome.TimedOut, await wait.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(1, queue.Metrics.BarrierTimeouts);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Barrier_CancellationDoesNotWaitForInputPublication(bool cancelBeforeWait)
+    {
+        var queue = new OrderedInputQueue();
+        queue.Admit(Seq(1));
+        using var cancellation = new CancellationTokenSource();
+
+        if (cancelBeforeWait)
+            cancellation.Cancel();
+
+        Task<BarrierOutcome> cancelled = queue.WaitForInputsBeforeAsync(Seq(2), Timeout.InfiniteTimeSpan, cancellation.Token);
+        Task<BarrierOutcome> remaining = queue.WaitForInputsBeforeAsync(Seq(2), TimeSpan.FromSeconds(5));
+
+        if (!cancelBeforeWait)
+            cancellation.Cancel();
+
+        var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(cancellation.Token, exception.CancellationToken);
+        Assert.False(remaining.IsCompleted);
+
+        queue.Attach(Seq(1), () => InputDisposition.Applied);
+
+        Assert.Equal(BarrierOutcome.Satisfied, await remaining);
+        Assert.Equal(0, queue.Metrics.BarrierTimeouts);
+    }
+
+    [Fact]
     public async Task Barrier_ReleasesWhenEarlierInputSettlesWithoutApplying()
     {
         var queue = new OrderedInputQueue();

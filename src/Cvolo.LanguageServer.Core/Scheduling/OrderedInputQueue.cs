@@ -214,6 +214,9 @@ public sealed class OrderedInputQueue : IInputBarrier
     /// </summary>
     public Task<BarrierOutcome> WaitForInputsBeforeAsync(IngressSequence requestSequence, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled<BarrierOutcome>(cancellationToken);
+
         lock (_gate)
         {
             _barrierWaits++;
@@ -233,21 +236,27 @@ public sealed class OrderedInputQueue : IInputBarrier
                 Completion = new TaskCompletionSource<BarrierOutcome>(TaskCreationOptions.RunContinuationsAsynchronously),
             };
 
-            if (timeout != Timeout.InfiniteTimeSpan)
+            Task? timeoutTask = timeout == Timeout.InfiniteTimeSpan ? null : Task.Delay(timeout, CancellationToken.None);
+            _waiters.Add(waiter);
+
+            // Registration and a zero-duration timeout can invoke their callbacks synchronously.
+            // The waiter must already belong to the queue when either callback tries to remove it.
+            if (cancellationToken.CanBeCanceled)
             {
-                _ = Task.Delay(timeout, CancellationToken.None).ContinueWith(
+                waiter.Registration = cancellationToken.Register(() => CancelWaiter(waiter, cancellationToken), useSynchronizationContext: false);
+                if (waiter.Completion.Task.IsCompleted)
+                    waiter.Registration.Unregister();
+            }
+
+            if (timeoutTask is not null)
+            {
+                _ = timeoutTask.ContinueWith(
                     _ => TimeoutWaiter(waiter),
                     CancellationToken.None,
                     TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);
             }
 
-            if (cancellationToken.CanBeCanceled)
-            {
-                waiter.Registration = cancellationToken.Register(state => CancelWaiter((Waiter)state!), waiter, useSynchronizationContext: false);
-            }
-
-            _waiters.Add(waiter);
             return waiter.Completion.Task;
         }
     }
@@ -291,7 +300,7 @@ public sealed class OrderedInputQueue : IInputBarrier
         waiter.Completion.TrySetResult(BarrierOutcome.TimedOut);
     }
 
-    private void CancelWaiter(Waiter waiter)
+    private void CancelWaiter(Waiter waiter, CancellationToken cancellationToken)
     {
         lock (_gate)
         {
@@ -301,7 +310,7 @@ public sealed class OrderedInputQueue : IInputBarrier
             }
         }
 
-        waiter.Completion.TrySetResult(BarrierOutcome.Completed);
+        waiter.Completion.TrySetCanceled(cancellationToken);
     }
 
     private void ApplyAttachedHead()
@@ -410,7 +419,9 @@ public sealed class OrderedInputQueue : IInputBarrier
         {
             if (IsSatisfied(waiter.ExclusiveTarget))
             {
-                waiter.Registration.Dispose();
+                // A cancellation callback may already be waiting for _gate. Unregister
+                // without waiting for that callback, which will observe the removed waiter.
+                waiter.Registration.Unregister();
                 waiter.Completion.TrySetResult(BarrierOutcome.Satisfied);
             }
             else
