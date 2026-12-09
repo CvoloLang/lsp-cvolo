@@ -11,7 +11,7 @@ permissions:
 
 env:
   # Candidate revision including the partial-analysis snapshot API.
-  CVOLO_CANDIDATE_COMMIT: 510bc1a70113516f2070fa9da067b42933a80278
+  CVOLO_CANDIDATE_COMMIT: be48a91eab12822afd67d1004574ae6664a7e662
 
 jobs:
   integration:
