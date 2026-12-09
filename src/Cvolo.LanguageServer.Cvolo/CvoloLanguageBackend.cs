@@ -353,15 +353,15 @@ internal sealed partial class CvoloLanguageBackend(
 
         lock (session.Gate)
         {
-            ProjectSnapshot next = session.Current;
-            var changed = false;
+            ProjectSnapshot current = session.Current;
+            var changes = new Dictionary<DocumentId, SourceText>();
 
-            foreach (DocumentId documentId in next.DocumentIds)
+            foreach (DocumentId documentId in current.DocumentIds)
             {
                 if (openIds.Contains(documentId))
                     continue;
 
-                DocumentSnapshot document = next.GetDocument(documentId);
+                DocumentSnapshot document = current.GetDocument(documentId);
                 if (!File.Exists(document.FilePath))
                     continue;
 
@@ -381,17 +381,48 @@ internal sealed partial class CvoloLanguageBackend(
                     continue;
                 }
 
-                session.SetDiskBaseline(documentId, SourceText.From(diskText));
-                if (string.Equals(document.Text.ToString(), diskText, StringComparison.Ordinal))
-                    continue;
-
-                next = next.WithDocument(documentId, SourceText.From(diskText));
-                changed = true;
+                var source = SourceText.From(diskText);
+                session.SetDiskBaseline(documentId, source);
+                if (!string.Equals(document.Text.ToString(), diskText, StringComparison.Ordinal))
+                    changes.Add(documentId, source);
             }
 
-            if (changed)
-                session.Advance(next);
+            if (changes.Count == 0)
+                return new ToolingBackendSnapshot(current, session.Generation);
 
+            // A closed-file edit can change the resolved SDK closure just like an editor edit.
+            // Ask Tooling to resolve the whole universe once, with every open overlay intact.
+            // Extracted package-source sessions must remain in their own universe.
+            if (!session.IsPackageSource)
+            {
+                var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+                var overrides = new Dictionary<string, string>(comparer);
+                foreach (DocumentSnapshot document in current.Documents.Values)
+                {
+                    SourceText source = changes.TryGetValue(document.Id, out SourceText? updated) ? updated : document.Text;
+                    overrides[document.FilePath] = source.ToString();
+                }
+
+                try
+                {
+                    CvoloProject advanced = session.Project.Advance(overrides);
+                    session.SetProject(advanced);
+                    session.Advance(advanced.InitialSnapshot);
+                    return new ToolingBackendSnapshot(session.Current, session.Generation);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Write(CoreLogLevel.Warning, $"Closed-document closure refresh failed for '{session.Project.ProjectPath}': {ex.Message}");
+                }
+            }
+
+            ProjectSnapshot next = current;
+            foreach (var (documentId, source) in changes)
+            {
+                next = next.WithDocument(documentId, source);
+            }
+
+            session.Advance(next);
             return new ToolingBackendSnapshot(session.Current, session.Generation);
         }
     }

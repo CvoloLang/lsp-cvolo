@@ -167,6 +167,58 @@ public class CvoloLibraryClosureTests : IDisposable
     }
 
     [Fact]
+    public void ClosedFileChanges_RefreshSdkClosureWithoutLosingOpenOverlay()
+    {
+        using var workspace = TestWorkspace.CreateProject(["main.cvl", "helper.cvl", "other.cvl"], file => file switch
+        {
+            "main.cvl" => "int Main() { return 0; }\n",
+            "helper.cvl" => "int Helper() { return 1; }\n",
+            _ => "int Other() { return 2; }\n",
+        });
+        var backend = new CvoloLanguageBackend([workspace.DirectoryPath], null, _logger);
+        var mainUri = DocumentUri.Create(workspace.PathOf("main.cvl"));
+        var helperUri = DocumentUri.Create(workspace.PathOf("helper.cvl"));
+        var otherUri = DocumentUri.Create(workspace.PathOf("other.cvl"));
+        var session = (CvoloProjectSession)backend.OpenProject(mainUri)!;
+        var main = (CvoloDocumentHandle)backend.Resolve(session, mainUri);
+        var helper = (CvoloDocumentHandle)backend.Resolve(session, helperUri);
+        var other = (CvoloDocumentHandle)backend.Resolve(session, otherUri);
+        const string overlay = "int Main() { return Helper() + Other(); }\n";
+        const string imported = "using System;\nint Helper() { Console.WriteLine(\"hi\"); return 1; }\n";
+        const string otherEdited = "int Other() { return 42; }\n";
+
+        var before = (ToolingBackendSnapshot)backend.UpdateDocument(session, main, overlay);
+        Assert.DoesNotContain(before.Snapshot.Documents.Values, IsConsole);
+
+        File.WriteAllText(helperUri.LocalPath, imported);
+        File.WriteAllText(otherUri.LocalPath, otherEdited);
+        var after = (ToolingBackendSnapshot)backend.SynchronizeClosedDocuments(session, [main]);
+
+        Assert.Equal(before.Generation + 1, after.Generation);
+        var console = Assert.Single(after.Snapshot.Documents.Values, IsConsole);
+        Assert.True(backend.TryResolveDocument(session, DocumentUri.Create(console.FilePath), out _));
+        Assert.Equal(overlay, after.Snapshot.GetDocument(main.DocumentId).Text.ToString());
+        Assert.Equal(imported, after.Snapshot.GetDocument(helper.DocumentId).Text.ToString());
+        Assert.Equal(otherEdited, after.Snapshot.GetDocument(other.DocumentId).Text.ToString());
+        Assert.Equal("int Main() { return 0; }\n", File.ReadAllText(mainUri.LocalPath));
+        Assert.DoesNotContain(before.Snapshot.Documents.Values, IsConsole);
+        Assert.Equal("int Helper() { return 1; }\n", before.Snapshot.GetDocument(helper.DocumentId).Text.ToString());
+
+        var unchanged = (ToolingBackendSnapshot)backend.SynchronizeClosedDocuments(session, [main]);
+        Assert.Equal(after.Generation, unchanged.Generation);
+        Assert.Same(after.Snapshot, unchanged.Snapshot);
+
+        File.WriteAllText(helperUri.LocalPath, "int Helper() { return 1; }\n");
+        var removed = (ToolingBackendSnapshot)backend.SynchronizeClosedDocuments(session, [main]);
+
+        Assert.Equal(after.Generation + 1, removed.Generation);
+        Assert.DoesNotContain(removed.Snapshot.Documents.Values, IsConsole);
+        Assert.Equal(overlay, removed.Snapshot.GetDocument(main.DocumentId).Text.ToString());
+        Assert.Equal(otherEdited, removed.Snapshot.GetDocument(other.DocumentId).Text.ToString());
+        Assert.Contains(after.Snapshot.Documents.Values, IsConsole);
+    }
+
+    [Fact]
     public void ClosureRefresh_PreservesOtherUnsavedDocuments()
     {
         using var workspace = TestWorkspace.CreateProject(["main.cvl", "helper.cvl"], file =>
