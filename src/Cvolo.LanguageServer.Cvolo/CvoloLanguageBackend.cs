@@ -90,26 +90,27 @@ internal sealed partial class CvoloLanguageBackend(
 
     private CvoloProjectSession? CreatePackageSession(CvoloProjectSession owner, string filePath)
     {
-        if (!owner.Project.InitialSnapshot.TryGetPackageSource(filePath, out PackageSourceDocument source))
+        var project = owner.CapturePublished().Project;
+        if (!project.InitialSnapshot.TryGetPackageSource(filePath, out PackageSourceDocument source))
         {
             return null;
         }
 
-        var packageKey = "package:" + owner.Project.ProjectPath + ":" + source.PackageId + ":" + source.Version;
+        var packageKey = "package:" + project.ProjectPath + ":" + source.PackageId + ":" + source.Version;
 
-        return _sessions.GetOrAdd(packageKey, _ => BuildPackageSession(owner, source));
+        return _sessions.GetOrAdd(packageKey, _ => BuildPackageSession(project, source));
     }
 
-    private CvoloProjectSession BuildPackageSession(CvoloProjectSession owner, PackageSourceDocument source)
+    private CvoloProjectSession BuildPackageSession(CvoloProject owner, PackageSourceDocument source)
     {
         var stopwatch = Stopwatch.StartNew();
-        IReadOnlyList<PackageSourceDocument> sources = owner.Project.InitialSnapshot.GetPackageSources(source.PackageId, source.Version);
+        IReadOnlyList<PackageSourceDocument> sources = owner.InitialSnapshot.GetPackageSources(source.PackageId, source.Version);
         var workspace = CvoloWorkspace.Create();
-        var project = workspace.OpenPackageSource(owner.Project.ProjectPath, sources);
+        var project = workspace.OpenPackageSource(owner.ProjectPath, sources);
         _logger.Write(
             CoreLogLevel.Info,
-            $"Opened package source session '{source.PackageId}@{source.Version}' for '{owner.Project.ProjectPath}'.");
-        LogTiming("BuildPackageSession", stopwatch, $"package='{source.PackageId}@{source.Version}', sources={sources.Count}, owner='{owner.Project.ProjectPath}'", 100);
+            $"Opened package source session '{source.PackageId}@{source.Version}' for '{owner.ProjectPath}'.");
+        LogTiming("BuildPackageSession", stopwatch, $"package='{source.PackageId}@{source.Version}', sources={sources.Count}, owner='{owner.ProjectPath}'", 100);
         return new CvoloProjectSession(workspace, project, isPackageSource: true)
         {
             Analysis = new GenerationAnalysisRegistry(_metrics),
@@ -176,8 +177,7 @@ internal sealed partial class CvoloLanguageBackend(
             try
             {
                 CvoloProject advanced = session.Project.Advance(overrides);
-                session.SetProject(advanced);
-                session.Advance(advanced.InitialSnapshot);
+                session.Advance(advanced.InitialSnapshot, advanced);
                 LogTiming("TryRefreshSession", stopwatch, $"project='{session.Project.ProjectPath}', overrides={overrides.Count}, documents={session.Current.Documents.Count}, generation={session.Generation}", 100);
                 return true;
             }
@@ -254,9 +254,6 @@ internal sealed partial class CvoloLanguageBackend(
                 return false;
             }
 
-            if (toolingSnapshot.AdvancedProject is { } advancedProject)
-                session.SetProject(advancedProject);
-
             if (toolingSnapshot.ClearsEditorOverlay)
                 session.RemoveEditorOverlay(document.DocumentId);
 
@@ -266,7 +263,7 @@ internal sealed partial class CvoloLanguageBackend(
             if (toolingSnapshot.EditorOverlay is { } overlay)
                 session.SetEditorOverlay(document.DocumentId, overlay.Path, overlay.Text);
 
-            session.CommitStaged(toolingSnapshot.Snapshot, generationCommitted);
+            session.CommitStaged(toolingSnapshot.Snapshot, generationCommitted, toolingSnapshot.AdvancedProject);
             LogTiming("CommitDocumentUpdate", stopwatch, $"project='{session.Project.ProjectPath}', documentId={document.DocumentId}, generation={generationCommitted}", 50);
             return true;
         }
@@ -364,10 +361,8 @@ internal sealed partial class CvoloLanguageBackend(
     public BackendSnapshot CaptureCurrentSnapshot(BackendProject project)
     {
         var session = (CvoloProjectSession)project;
-        lock (session.Gate)
-        {
-            return new ToolingBackendSnapshot(session.Current, session.Generation);
-        }
+        var published = session.CapturePublished();
+        return new ToolingBackendSnapshot(published.Snapshot, published.Generation);
     }
 
     public bool IsDocumentSynchronized(BackendSnapshot snapshot, BackendDocumentHandle handle, string text)
@@ -443,8 +438,7 @@ internal sealed partial class CvoloLanguageBackend(
                 try
                 {
                     CvoloProject advanced = session.Project.Advance(overrides);
-                    session.SetProject(advanced);
-                    session.Advance(advanced.InitialSnapshot);
+                    session.Advance(advanced.InitialSnapshot, advanced);
                     return new ToolingBackendSnapshot(session.Current, session.Generation);
                 }
                 catch (Exception ex)
@@ -468,21 +462,14 @@ internal sealed partial class CvoloLanguageBackend(
     {
         var session = (CvoloProjectSession)project;
         var toolingSnapshot = (ToolingBackendSnapshot)snapshot;
-        lock (session.Gate)
-        {
-            return session.Generation == toolingSnapshot.Generation && ReferenceEquals(session.Current, toolingSnapshot.Snapshot);
-        }
+        var published = session.CapturePublished();
+        return published.Generation == toolingSnapshot.Generation && ReferenceEquals(published.Snapshot, toolingSnapshot.Snapshot);
     }
 
     public bool IsAnalysisReady(BackendProject project)
     {
         var session = (CvoloProjectSession)project;
-        long generation;
-        lock (session.Gate)
-        {
-            generation = session.Generation;
-        }
-
+        long generation = session.CapturePublished().Generation;
         return session.Analysis?.IsReady(generation) ?? true;
     }
 
@@ -1221,13 +1208,19 @@ internal sealed class CvoloProjectSession : BackendProject
 {
     private readonly Dictionary<DocumentId, SourceText> _diskBaselines;
     private readonly Dictionary<DocumentId, (string Path, string Text)> _editorOverlays = new();
+    private PublishedState _published;
+
+    /// <summary>
+    /// Immutable publication unit. Readers must capture this reference once when
+    /// they need more than one of the project, snapshot and generation values.
+    /// </summary>
+    internal sealed record PublishedState(CvoloProject Project, ProjectSnapshot Snapshot, long Generation);
 
     public CvoloProjectSession(CvoloWorkspace workspace, CvoloProject project, bool isPackageSource = false)
     {
         Workspace = workspace;
-        Project = project;
         IsPackageSource = isPackageSource;
-        Current = project.InitialSnapshot;
+        _published = new PublishedState(project, project.InitialSnapshot, 0);
         _diskBaselines = project.InitialSnapshot.Documents
             .ToDictionary(pair => pair.Key, pair => pair.Value.Text);
     }
@@ -1242,13 +1235,22 @@ internal sealed class CvoloProjectSession : BackendProject
     /// </summary>
     public bool IsPackageSource { get; }
 
-    public CvoloProject Project { get; private set; }
+    public CvoloProject Project => CapturePublished().Project;
 
     public ProjectSnapshot Baseline => Project.InitialSnapshot;
 
-    public ProjectSnapshot Current { get; private set; }
+    public ProjectSnapshot Current => CapturePublished().Snapshot;
 
-    public long Generation { get; private set; }
+    public long Generation => CapturePublished().Generation;
+
+    /// <summary>
+    /// Returns the last committed immutable state without waiting for compiler
+    /// work under Gate. A staged candidate is not visible until publication.
+    /// </summary>
+    public PublishedState CapturePublished()
+    {
+        return Volatile.Read(ref _published);
+    }
 
     public SourceText ReadDiskBaseline(DocumentId documentId)
     {
@@ -1305,11 +1307,6 @@ internal sealed class CvoloProjectSession : BackendProject
         }
     }
 
-    public void SetProject(CvoloProject project)
-    {
-        Project = project;
-    }
-
     /// <summary>
     /// Serializes advancement of <see cref="Current"/> for this project.
     /// </summary>
@@ -1326,22 +1323,19 @@ internal sealed class CvoloProjectSession : BackendProject
     /// Publishes <paramref name="snapshot"/> as the new current snapshot and
     /// increments the generation. Callers must hold <see cref="Gate"/>.
     /// </summary>
-    public void Advance(ProjectSnapshot snapshot)
+    public void Advance(ProjectSnapshot snapshot, CvoloProject? project = null)
     {
-        Current = snapshot;
-        Generation++;
-        Analysis?.Request(snapshot, Generation);
+        CommitStaged(snapshot, Generation + 1, project);
     }
 
     /// <summary>
     /// Commits a staged snapshot at the specified generation without incrementing.
     /// Callers must hold <see cref="Gate"/>.
     /// </summary>
-    public void CommitStaged(ProjectSnapshot snapshot, long generation)
+    public void CommitStaged(ProjectSnapshot snapshot, long generation, CvoloProject? project = null)
     {
-        Current = snapshot;
-        Generation = generation;
-        Analysis?.Request(snapshot, Generation);
+        Volatile.Write(ref _published, new PublishedState(project ?? Project, snapshot, generation));
+        Analysis?.Request(snapshot, generation);
     }
 }
 

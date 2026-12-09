@@ -103,6 +103,61 @@ public class CvoloLibraryClosureTests : IDisposable
     }
 
     [Fact]
+    public async Task PublishedSnapshotReads_DoNotWaitForProjectWriter()
+    {
+        var session = (CvoloProjectSession)_backend.OpenProject(MainUri)!;
+        var handle = _backend.Resolve(session, MainUri);
+        var before = (ToolingBackendSnapshot)_backend.CaptureCurrentSnapshot(session);
+        var original = session.Project;
+        var staged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim(false);
+
+        Task writer = Task.Run(() =>
+        {
+            lock (session.Gate)
+            {
+                var (candidate, generation) = _backend.StageDocumentUpdate(session, handle,
+                    "using System;\nint Main() { Console.WriteLine(\"hi\"); return 0; }");
+                staged.TrySetResult();
+                if (!release.Wait(TimeSpan.FromSeconds(15)))
+                    throw new TimeoutException("Snapshot reader did not release the writer.");
+
+                Assert.True(_backend.CommitDocumentUpdate(session, handle, candidate, generation));
+            }
+        });
+
+        try
+        {
+            await staged.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await Task.Run(() =>
+            {
+                var published = session.CapturePublished();
+                var captured = (ToolingBackendSnapshot)_backend.CaptureCurrentSnapshot(session);
+
+                Assert.Same(original, published.Project);
+                Assert.Same(before.Snapshot, published.Snapshot);
+                Assert.Equal(before.Generation, published.Generation);
+                Assert.Same(before.Snapshot, captured.Snapshot);
+                Assert.Equal(before.Generation, captured.Generation);
+                Assert.True(_backend.IsCurrentSnapshot(session, before));
+                _backend.IsAnalysisReady(session);
+            }).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            release.Set();
+            await writer.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        var committed = session.CapturePublished();
+        Assert.NotSame(original, committed.Project);
+        Assert.Same(committed.Project.InitialSnapshot, committed.Snapshot);
+        Assert.Equal(before.Generation + 1, committed.Generation);
+        Assert.Contains(committed.Snapshot.Documents.Values, IsConsole);
+        Assert.False(_backend.IsCurrentSnapshot(session, before));
+    }
+
+    [Fact]
     public void StaleStagedImportClosure_DoesNotReplaceCommittedProject()
     {
         var session = (CvoloProjectSession)_backend.OpenProject(MainUri)!;
