@@ -114,12 +114,14 @@ public class DiagnosticSchedulerTests
     /// <summary>
     /// A changed lock must recover an idle partial project without any client
     /// notification. An unchanged lock cannot start an analysis, and the
-    /// recovered generation must retain the open document's exact overlay.
+    /// recovered generation must retain the open document's exact overlay
+    /// and request a refresh of editor features exactly once.
     /// </summary>
     [Fact]
     public async Task PartialAnalysis_ReconcilesMissedLockEventWithoutSourceEdit()
     {
-        var harness = new Harness();
+        int refreshes = 0;
+        var harness = new Harness(() => Interlocked.Increment(ref refreshes));
         using var scheduler = harness.Scheduler;
         harness.Backend.PartialPackageGraph = true;
         harness.Backend.OnGetDiagnostics = (snapshot, targets) => EmptyRun(snapshot) with
@@ -134,12 +136,15 @@ public class DiagnosticSchedulerTests
 
         await WaitUntil(() => Volatile.Read(ref harness.Backend.PackageLockChecks) > 0, "unchanged lock check");
         Assert.Equal(0, Volatile.Read(ref harness.Backend.PackageRecoveries));
+        Assert.Equal(0, Volatile.Read(ref refreshes));
         Assert.Equal(1, Volatile.Read(ref harness.Backend.GetDiagnosticsCalls));
         Assert.True(harness.Store.IsCurrent(before));
 
         harness.Backend.PackageLockChanged = true;
         await WaitUntil(() => harness.Publisher.Publishes.Count >= 2, "diagnostics after missed lock event");
+        await WaitUntil(() => Volatile.Read(ref refreshes) > 0, "editor refresh after missed lock event");
 
+        Assert.Equal(1, Volatile.Read(ref refreshes));
         Assert.Equal(1, Volatile.Read(ref harness.Backend.PackageRecoveries));
         Assert.False(harness.Store.IsCurrent(before));
         Assert.True(harness.Store.TryCapture(DocA, out var after));
@@ -491,13 +496,13 @@ public class DiagnosticSchedulerTests
 
     private sealed class Harness
     {
-        public Harness()
+        public Harness(Action? onPackageAnalysisChanged = null)
         {
             Backend = new ControllableBackend();
             Store = new DocumentStore(Backend, new RecordingCoreLogger());
             Publisher = new RecordingPublisher();
             Logger = new RecordingLspLogger();
-            Scheduler = new DiagnosticScheduler(Store, Publisher, Logger);
+            Scheduler = new DiagnosticScheduler(Store, Publisher, Logger, onPackageAnalysisChanged);
         }
 
         public ControllableBackend Backend { get; }
