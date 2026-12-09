@@ -14,6 +14,14 @@ internal interface IDiagnosticPublisher
     void PublishEmpty(DocumentUri uri);
 
     /// <summary>
+    /// Notifies the user about a committed incomplete semantic analysis.
+    /// The scheduler deduplicates identical reasons for each open project.
+    /// </summary>
+    void ShowPartialAnalysis(string message)
+    {
+    }
+
+    /// <summary>
     /// Reports that analysis is currently unavailable and clears any stale marks.
     /// This is deliberately distinct from <see cref="PublishEmpty(IReadOnlyList{DiagnosticPublishTarget})"/>:
     /// an empty set is a claim that the current input was validated and has no diagnostics,

@@ -84,6 +84,16 @@ internal sealed class DiagnosticSink(ILspLogger? logger = null)
     /// </summary>
     public void ShowError(string message)
     {
+        ShowMessage(1, message);
+    }
+
+    public void ShowWarning(string message)
+    {
+        ShowMessage(2, message);
+    }
+
+    private void ShowMessage(int type, string message)
+    {
         JsonRpc? rpc;
         lock (_lock)
         {
@@ -95,11 +105,11 @@ internal sealed class DiagnosticSink(ILspLogger? logger = null)
 
         try
         {
-            ObserveNotification(rpc.NotifyWithParameterObjectAsync("window/showMessage", new { type = 1, message }), _logger);
+            ObserveNotification(rpc.NotifyWithParameterObjectAsync("window/showMessage", new { type, message }), _logger);
         }
         catch (Exception ex)
         {
-            _logger.Warning($"Showing project load error failed: {ex.Message}");
+            _logger.Warning($"Showing project analysis message failed: {ex.Message}");
         }
     }
 

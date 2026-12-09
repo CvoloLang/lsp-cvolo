@@ -50,7 +50,7 @@ public class DiagnosticSchedulerTests
             {
                 entered.SetResult();
                 release.Task.Wait();
-                return RunWithDiagnostic(snapshot, "stale");
+                return RunWithDiagnostic(snapshot, "stale") with { PartialAnalysisMessage = "Stale partial state." };
             }
 
             return EmptyRun(snapshot);
@@ -70,6 +70,45 @@ public class DiagnosticSchedulerTests
 
         Assert.Single(harness.Publisher.Publishes);
         Assert.DoesNotContain(harness.Publisher.Publishes, p => p.Run.Diagnostics.Any(d => d.Code == "stale"));
+        Assert.Empty(harness.Publisher.PartialAnalysisMessages);
+    }
+
+    /// <summary>
+    /// Only committed partial states notify. Repeated edits do not repeat a
+    /// warning, but a different failure or degradation after recovery does.
+    /// </summary>
+    [Fact]
+    public async Task PartialAnalysis_NotifiesOnChangedReasonAndAfterRecovery()
+    {
+        var harness = new Harness();
+        harness.Backend.OnGetDiagnostics = (snapshot, targets) => EmptyRun(snapshot) with
+        {
+            PartialAnalysisMessage = ((FakeSnapshot)snapshot).Texts[DocA] switch
+            {
+                "obsolete" or "obsolete edited" => "Package A is obsolete.",
+                "missing" => "Package B is missing.",
+                _ => null,
+            },
+        };
+
+        Assert.NotNull(harness.Store.Open(DocA, "cvolo", 1, "obsolete"));
+        Assert.True(harness.Store.TryGetProject(DocA, out BackendProject? project));
+
+        string[] revisions = ["obsolete", "obsolete edited", "missing", "complete", "obsolete"];
+        int[] counts = [1, 1, 2, 2, 3];
+        for (int index = 0; index < revisions.Length; index++)
+        {
+            if (index > 0)
+                Assert.NotNull(harness.Store.ApplyChanges(DocA, index + 1, [new DocumentChange(null, revisions[index])]));
+
+            harness.Scheduler.Schedule(project);
+            int expectedPublications = index + 1;
+            await WaitUntil(() => harness.Publisher.Publishes.Count >= expectedPublications, "partial analysis publication");
+            Assert.Equal(counts[index], harness.Publisher.PartialAnalysisMessages.Length);
+        }
+
+        Assert.Equal(["Package A is obsolete.", "Package B is missing.", "Package A is obsolete."],
+            harness.Publisher.PartialAnalysisMessages);
     }
 
     [Fact]
@@ -567,6 +606,27 @@ public class DiagnosticSchedulerTests
         public List<DocumentUri> Empties { get; } = [];
 
         public List<DocumentUri> Unavailables { get; } = [];
+
+        private readonly List<string> _partialAnalysisMessages = [];
+
+        public string[] PartialAnalysisMessages
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _partialAnalysisMessages.ToArray();
+                }
+            }
+        }
+
+        public void ShowPartialAnalysis(string message)
+        {
+            lock (_lock)
+            {
+                _partialAnalysisMessages.Add(message);
+            }
+        }
 
         public TaskCompletionSource? PublishEntered { get; set; }
 

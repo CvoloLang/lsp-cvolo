@@ -98,7 +98,12 @@ internal sealed class DiagnosticScheduler(DocumentStore store, IDiagnosticPublis
                     var synchronized = eligible.Where(target => target.IsSynchronized).ToArray();
                     var unavailable = eligible.Where(target => !target.IsSynchronized).ToArray();
                     if (synchronized.Length > 0)
+                    {
+                        if (worker.UpdatePartialAnalysisMessage(run.PartialAnalysisMessage) && run.PartialAnalysisMessage is { } message)
+                            publisher.ShowPartialAnalysis(message);
+
                         publisher.Publish(context with { Targets = synchronized }, run);
+                    }
 
                     if (unavailable.Length > 0)
                         publisher.PublishUnavailable(unavailable);
@@ -147,6 +152,7 @@ internal sealed class DiagnosticScheduler(DocumentStore store, IDiagnosticPublis
         private bool _running;
         private bool _stopped;
         private int _consecutiveFailures;
+        private string? _partialAnalysisMessage;
         private long _revision;
 
         public bool IsStopped
@@ -177,6 +183,23 @@ internal sealed class DiagnosticScheduler(DocumentStore store, IDiagnosticPublis
                 _stopped = true;
                 _pending = false;
                 _revision++;
+            }
+        }
+
+        /// <summary>
+        /// Deduplicates notifications for committed analysis states. A complete
+        /// run clears the remembered reason, allowing a later degradation to
+        /// notify again. Draining the project discards the worker and its state.
+        /// </summary>
+        public bool UpdatePartialAnalysisMessage(string? message)
+        {
+            lock (_lock)
+            {
+                if (_stopped || string.Equals(_partialAnalysisMessage, message, StringComparison.Ordinal))
+                    return false;
+
+                _partialAnalysisMessage = message;
+                return true;
             }
         }
 

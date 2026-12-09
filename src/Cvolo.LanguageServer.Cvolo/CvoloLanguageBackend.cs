@@ -645,7 +645,19 @@ internal sealed partial class CvoloLanguageBackend(
         }
 
         LogTiming("GetDiagnostics", stopwatch, $"targets={targets.Count}, texts={texts.Count}, diagnostics={diagnostics.Count}", 100);
-        return new BackendDiagnosticRun(texts, diagnostics);
+        var run = new BackendDiagnosticRun(texts, diagnostics);
+#if CVOLO_PARTIAL_PACKAGE_ANALYSIS
+        if (toolingSnapshot.IsPartial)
+        {
+            var reasons = toolingSnapshot.PackageFailures.Select(failure => failure.Message);
+            return run with
+            {
+                PartialAnalysisMessage = "Cvolo project is using partial semantic analysis. Some packages are unavailable. See Problems for details. "
+                    + string.Join(" ", reasons),
+            };
+        }
+#endif
+        return run;
     }
 
     private static bool TryMapLocation(

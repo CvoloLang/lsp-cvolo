@@ -94,6 +94,11 @@ internal sealed class DiagnosticPublisher(ILspLogger logger, DiagnosticSink sink
         sink.Publish(new PublishDiagnosticsPayload(ToUri(uri), null, [diagnostic]));
     }
 
+    public void ShowPartialAnalysis(string message)
+    {
+        sink.ShowWarning(message);
+    }
+
     public void PublishEmpty(IReadOnlyList<DiagnosticPublishTarget> targets)
     {
         foreach (DiagnosticPublishTarget target in targets)

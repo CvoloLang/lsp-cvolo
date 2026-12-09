@@ -38,4 +38,11 @@ internal sealed record BackendDiagnostic(
 /// </summary>
 internal sealed record BackendDiagnosticRun(
     IReadOnlyDictionary<DocumentUri, string> DocumentTexts,
-    IReadOnlyList<BackendDiagnostic> Diagnostics);
+    IReadOnlyList<BackendDiagnostic> Diagnostics)
+{
+    /// <summary>
+    /// Explains incomplete semantic analysis for this captured generation.
+    /// Null indicates no known package-related degradation.
+    /// </summary>
+    public string? PartialAnalysisMessage { get; init; }
+}
