@@ -167,3 +167,5 @@ sidecar count or the total published file count is not exactly 5, 5 and 11.
 ## Signed package smoke
 
 The release smoke independently creates an Ed25519-signed source-only `.cvlib` using the pinned Tooling. The extracted server must restore it, extract both Sector 5 sources and resolve a Definition into the package. Its native extraction directory is isolated and the extracted libsodium files are checked against the pinned NuGet asset for that RID. The fixture producer's dependencies are never copied into the release bundle. This requires the .NET SDK on the smoke-test host, not on the end user's machine.
+
+The test-only release candidate workflow also enables `-MeasureEditorChurn`. It checks repeated open/edit/close of one project and opening distinct project roots in the same archived server, reporting working set and private bytes after each batch. These observational measurements do not impose an arbitrary memory limit or force garbage collection.

@@ -197,7 +197,8 @@ jobs:
             -ExpectedServerVersion "$env:VERSION" `
             -ExpectedLanguageServerCommit "$env:COMMIT" `
             -ExpectedToolingVersion "$toolingVersion" `
-            -ExpectedCompilerLine "$(Select-Xml -Path artifacts/tooling-dir.props -XPath '/Project/PropertyGroup/CompilerCompatLine' | ForEach-Object { $_.Node.InnerText })"
+            -ExpectedCompilerLine "$(Select-Xml -Path artifacts/tooling-dir.props -XPath '/Project/PropertyGroup/CompilerCompatLine' | ForEach-Object { $_.Node.InnerText })" `
+            -MeasureEditorChurn
 
       - uses: actions/upload-artifact@v4
         with:

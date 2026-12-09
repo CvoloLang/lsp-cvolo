@@ -23,7 +23,8 @@ param(
     [Parameter(Mandatory = $true)][string]$ExpectedServerVersion,
     [Parameter(Mandatory = $true)][string]$ExpectedLanguageServerCommit,
     [Parameter(Mandatory = $true)][string]$ExpectedToolingVersion,
-    [Parameter(Mandatory = $true)][string]$ExpectedCompilerLine
+    [Parameter(Mandatory = $true)][string]$ExpectedCompilerLine,
+    [switch]$MeasureEditorChurn
 )
 
 $ErrorActionPreference = 'Stop'
@@ -431,6 +432,11 @@ int Main()
         Write-Host "[package-smoke] $Rid $($reference.Name) SHA-256=$expectedHash"
     }
     Write-Host '[package-smoke] signed package restore, source extraction and definition passed'
+
+    if ($MeasureEditorChurn) {
+        . (Join-Path $PSScriptRoot 'editor-churn.ps1')
+        Invoke-EditorChurn -Process $process -Reader $stdoutReader -Workspace $workspace -Rid $Rid
+    }
 
     Send-JsonRpc $process ([ordered]@{ jsonrpc = '2.0'; id = 2; method = 'shutdown'; params = $null })
     Wait-ForFrame -reader $stdoutReader -process $process -description 'shutdown response' -predicate { param($frame) $frame.id -eq 2 } | Out-Null
