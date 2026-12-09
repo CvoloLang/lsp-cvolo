@@ -251,6 +251,9 @@ internal sealed partial class CvoloLanguageBackend(
             if (toolingSnapshot.AdvancedProject is { } advancedProject)
                 session.SetProject(advancedProject);
 
+            if (toolingSnapshot.RestoredBaseline is { } baseline)
+                session.SetDiskBaseline(document.DocumentId, baseline);
+
             session.CommitStaged(toolingSnapshot.Snapshot, generationCommitted);
             LogTiming("CommitDocumentUpdate", stopwatch, $"project='{session.Project.ProjectPath}', documentId={document.DocumentId}, generation={generationCommitted}", 50);
             return true;
@@ -264,12 +267,30 @@ internal sealed partial class CvoloLanguageBackend(
 
         lock (session.Gate)
         {
-            // The disk baseline can change while a document is open (save, rename edits applied by
-            // the client, external tools). Read it at close so removing the editor overlay never
-            // resurrects the project text captured when the language server first opened it.
+            var (snapshot, generation) = StageBaselineRestore(project, handle);
+            CommitDocumentUpdate(project, handle, snapshot, generation);
+            return snapshot;
+        }
+    }
+
+    /// <summary>
+    /// Reads the latest disk baseline and prepares removal of the overlay. A document
+    /// removed from the current closure has no overlay left to restore.
+    /// </summary>
+    public (BackendSnapshot snapshot, long proposedGeneration) StageBaselineRestore(BackendProject project, BackendDocumentHandle handle)
+    {
+        var session = (CvoloProjectSession)project;
+        var document = (CvoloDocumentHandle)handle;
+
+        lock (session.Gate)
+        {
+            long proposed = session.Generation + 1;
+            if (!session.Current.TryGetDocument(document.DocumentId, out _))
+                return (new ToolingBackendSnapshot(session.Current, proposed), proposed);
+
             SourceText baseline = session.ReadDiskBaseline(document.DocumentId);
-            ProjectSnapshot next = AdvanceSnapshot(session, document.DocumentId, baseline.ToString());
-            return new ToolingBackendSnapshot(next, session.Generation);
+            var (next, advancedProject) = ComputeSnapshot(session, document.DocumentId, baseline.ToString());
+            return (new ToolingBackendSnapshot(next, proposed, advancedProject, baseline), proposed);
         }
     }
 
@@ -1221,9 +1242,7 @@ internal sealed class CvoloProjectSession : BackendProject
         {
             try
             {
-                var source = SourceText.From(File.ReadAllText(document.FilePath));
-                _diskBaselines[documentId] = source;
-                return source;
+                return SourceText.From(File.ReadAllText(document.FilePath));
             }
             catch (IOException)
             {
@@ -1291,7 +1310,7 @@ internal sealed class CvoloDocumentHandle(DocumentId documentId) : BackendDocume
     public DocumentId DocumentId { get; } = documentId;
 }
 
-internal sealed class ToolingBackendSnapshot(ProjectSnapshot snapshot, long generation, CvoloProject? advancedProject = null) : BackendSnapshot
+internal sealed class ToolingBackendSnapshot(ProjectSnapshot snapshot, long generation, CvoloProject? advancedProject = null, SourceText? restoredBaseline = null) : BackendSnapshot
 {
     public ProjectSnapshot Snapshot { get; } = snapshot;
 
@@ -1301,6 +1320,11 @@ internal sealed class ToolingBackendSnapshot(ProjectSnapshot snapshot, long gene
     /// The replacement semantic universe, if any, to publish only when the staged generation commits.
     /// </summary>
     public CvoloProject? AdvancedProject { get; } = advancedProject;
+
+    /// <summary>
+    /// The disk baseline observed during staging, recorded only if the close commits.
+    /// </summary>
+    public SourceText? RestoredBaseline { get; } = restoredBaseline;
 }
 
 /// <summary>

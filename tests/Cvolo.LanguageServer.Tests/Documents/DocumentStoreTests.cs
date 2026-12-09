@@ -192,6 +192,61 @@ public class DocumentStoreTests
     }
 
     [Fact]
+    public async Task Close_KeepsOverlayCurrentUntilBaselineCommits()
+    {
+        var (store, _, backend) = NewStore();
+        store.Open(A, "cvolo", 1, "disk");
+        store.ApplyChanges(A, 2, [new DocumentChange(null, "overlay")]);
+        var staged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim(false);
+
+        backend.AfterStage = () =>
+        {
+            staged.TrySetResult();
+            release.Wait(TimeSpan.FromSeconds(10));
+        };
+
+        var close = Task.Run(() => store.Close(A));
+        try
+        {
+            await staged.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(store.TryCapture(A, out var before));
+            Assert.Equal("overlay", before.Document.Text);
+            Assert.Equal("overlay", Assert.IsType<FakeSnapshot>(before.CurrentProjectSnapshot).Text);
+            Assert.True(store.IsCurrent(before));
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        Assert.NotNull(await close.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(store.TryCapture(A, out _));
+        Assert.Equal("disk", backend.TextOf(A));
+    }
+
+    [Fact]
+    public void Close_ProjectGenerationConflict_RestagesBaseline()
+    {
+        var (store, _, backend) = NewStore();
+        store.Open(A, "cvolo", 1, "disk");
+        store.ApplyChanges(A, 2, [new DocumentChange(null, "overlay")]);
+        Assert.True(store.TryCapture(A, out var before));
+        int stages = 0;
+
+        backend.AfterStage = () =>
+        {
+            if (++stages == 1)
+                backend.UpdateDocument(before.Project, before.Document.BackendDocument, "overlay");
+        };
+
+        Assert.NotNull(store.Close(A));
+        Assert.Equal(2, stages);
+        Assert.False(store.TryCapture(A, out _));
+        Assert.Equal("disk", backend.TextOf(A));
+    }
+
+    [Fact]
     public void Close_ForUnopenedDocument_IsTolerated_AndLogged()
     {
         var (store, logger, _) = NewStore();
@@ -390,7 +445,7 @@ public class DocumentStoreTests
         Assert.Equal(1, metrics.DidChange);
         Assert.Equal(1, metrics.DidClose);
         Assert.Equal(1, metrics.SnapshotAdvances);
-        Assert.Equal(5, metrics.PublicationGateHolds);
+        Assert.Equal(6, metrics.PublicationGateHolds);
         Assert.Contains("didChange=1", metrics.FormatReport());
     }
 
@@ -489,6 +544,20 @@ public class DocumentStoreTests
                 fake.CurrentSnapshot = candidate;
                 return true;
             }
+        }
+
+        public (BackendSnapshot snapshot, long proposedGeneration) StageBaselineRestore(BackendProject project, BackendDocumentHandle handle)
+        {
+            FakeSnapshot snapshot;
+            lock (_gate)
+            {
+                RestoreCalls++;
+                var fake = (FakeProject)project;
+                snapshot = new FakeSnapshot(fake.Baseline ?? string.Empty, fake.Generation + 1);
+            }
+
+            AfterStage?.Invoke();
+            return (snapshot, snapshot.Generation);
         }
 
         public BackendSnapshot RestoreBaseline(BackendProject project, BackendDocumentHandle handle)

@@ -257,15 +257,14 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
         var gate = _gates.GetOrAdd(uri, static _ => new object());
         lock (gate)
         {
-            // Short input transaction: remove the overlay and capture the backend
-            // handles, then restore the baseline outside the publication gate so
-            // the backend's disk/parse work cannot stall input publication.
+            // Keep the document open until the replacement snapshot is ready. Closed-file
+            // synchronization must continue to treat its editor text as authoritative.
             BackendProject project;
             BackendDocumentHandle handle;
             lock (_publicationGate)
             {
                 _metrics?.RecordPublicationGateHold(stopwatch.ElapsedTicks);
-                if (!_documents.TryRemove(uri, out DocumentEntry? current))
+                if (!_documents.TryGetValue(uri, out DocumentEntry? current))
                 {
                     _logger.Write(CoreLogLevel.Warning, $"didClose for unopened document '{uri}' ignored.");
                     return null;
@@ -277,10 +276,34 @@ internal sealed class DocumentStore(ILanguageBackend backend, ICoreLogger? logge
 
             try
             {
-                backend.RestoreBaseline(project, handle);
+                while (true)
+                {
+                    var (snapshot, proposedGeneration) = backend.StageBaselineRestore(project, handle);
+                    var publishWatch = Stopwatch.StartNew();
+                    lock (_publicationGate)
+                    {
+                        if (!backend.CommitDocumentUpdate(project, handle, snapshot, proposedGeneration))
+                        {
+                            _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
+                            continue;
+                        }
+
+                        _documents.TryRemove(uri, out _);
+                        _metrics?.RecordPublicationGateHold(publishWatch.ElapsedTicks);
+                        break;
+                    }
+                }
             }
             catch (Exception ex)
             {
+                // The editor has closed the document even if the backend could not restore it.
+                // Preserve close-for-failure behavior; the next closed-file synchronization
+                // can retry reading the disk state.
+                lock (_publicationGate)
+                {
+                    _documents.TryRemove(uri, out _);
+                }
+
                 _logger.Write(CoreLogLevel.Error, $"Restoring baseline for '{uri}' failed: {ex.Message}");
             }
 

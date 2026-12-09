@@ -75,6 +75,14 @@ internal interface ILanguageBackend
     /// baseline text, and returns the resulting snapshot.
     /// </summary>
     BackendSnapshot RestoreBaseline(BackendProject project, BackendDocumentHandle handle);
+
+    /// <summary>
+    /// Prepares removal of the editor overlay without publishing the new snapshot.
+    /// Backends with staged updates must also implement staged baseline restoration.
+    /// </summary>
+    (BackendSnapshot snapshot, long proposedGeneration) StageBaselineRestore(BackendProject project, BackendDocumentHandle handle)
+        => (RestoreBaseline(project, handle), 0);
+
     /// <summary>
     /// Captures the project's current immutable snapshot together with its
     /// adapter-owned generation. Used for semantic work that must be pinned to
@@ -91,8 +99,8 @@ internal interface ILanguageBackend
         => CaptureCurrentSnapshot(project);
     /// <summary>
     /// Reports whether <paramref name="snapshot"/> is still the project's
-    /// current snapshot. Implementations compare an adapter-owned generation,
-    /// not object identity.
+    /// current snapshot. A staged candidate sharing a generation with a different
+    /// committed snapshot must not be considered current.
     /// </summary>
     bool IsCurrentSnapshot(BackendProject project, BackendSnapshot snapshot);
     /// <summary>

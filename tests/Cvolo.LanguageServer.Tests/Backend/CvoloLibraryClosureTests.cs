@@ -353,6 +353,50 @@ public class CvoloLibraryClosureTests : IDisposable
     }
 
     [Fact]
+    public void StagedBaselineRestore_UsesLatestDiskTextOnlyOnCommit()
+    {
+        var session = (CvoloProjectSession)_backend.OpenProject(MainUri)!;
+        var handle = (CvoloDocumentHandle)_backend.Resolve(session, MainUri);
+        const string overlay = "using System;\nint Main() { Console.WriteLine(\"hi\"); return 0; }";
+        const string disk = "int Main() { return 42; }";
+
+        var before = (ToolingBackendSnapshot)_backend.UpdateDocument(session, handle, overlay);
+        File.WriteAllText(MainUri.LocalPath, disk);
+        var (staged, generation) = _backend.StageBaselineRestore(session, handle);
+        var candidate = (ToolingBackendSnapshot)staged;
+
+        Assert.Same(before.Snapshot, session.Current);
+        Assert.Equal(overlay, session.Current.GetDocument(handle.DocumentId).Text.ToString());
+        Assert.Contains(session.Current.Documents.Values, IsConsole);
+        Assert.Equal(disk, candidate.Snapshot.GetDocument(handle.DocumentId).Text.ToString());
+        Assert.DoesNotContain(candidate.Snapshot.Documents.Values, IsConsole);
+        Assert.True(_backend.CommitDocumentUpdate(session, handle, staged, generation));
+        Assert.Same(candidate.Snapshot, session.Current);
+        Assert.Equal(disk, session.Current.GetDocument(handle.DocumentId).Text.ToString());
+        Assert.Contains(before.Snapshot.Documents.Values, IsConsole);
+    }
+
+    [Fact]
+    public void RestoreBaseline_AfterSdkDocumentLeavesClosure_DoesNotReintroduceIt()
+    {
+        var session = (CvoloProjectSession)_backend.OpenProject(MainUri)!;
+        var main = _backend.Resolve(session, MainUri);
+        var imported = (ToolingBackendSnapshot)_backend.UpdateDocument(session, main,
+            "using System;\nint Main() { Console.WriteLine(\"hi\"); return 0; }");
+        var console = Assert.Single(imported.Snapshot.Documents.Values, IsConsole);
+        var handle = _backend.Resolve(session, DocumentUri.Create(console.FilePath));
+
+        var removed = (ToolingBackendSnapshot)_backend.UpdateDocument(session, main, "int Main() { return 0; }");
+        Assert.DoesNotContain(removed.Snapshot.Documents.Values, IsConsole);
+
+        var restored = (ToolingBackendSnapshot)_backend.RestoreBaseline(session, handle);
+
+        Assert.Same(removed.Snapshot, restored.Snapshot);
+        Assert.DoesNotContain(restored.Snapshot.Documents.Values, IsConsole);
+        Assert.True(_backend.IsCurrentSnapshot(session, restored));
+    }
+
+    [Fact]
     public void StdSourceWorkspace_DoesNotDuplicateBundledStd()
     {
         var stdPath = Path.Combine(AppContext.BaseDirectory, "libraries", "System", "Math", "Constants.cvl");
