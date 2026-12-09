@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$CompilerSource,
-    [Parameter(Mandatory = $true)][string]$ExpectedCommit
+    [Parameter(Mandatory = $true)][string]$ExpectedCommit,
+    [string]$TargetFramework
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -20,9 +21,15 @@ if ($LASTEXITCODE -ne 0 -or $actualCommit -ne $ExpectedCommit) {
 $version = (Get-Content (Join-Path $root 'tooling.version') -Raw).Trim()
 $compatibility = (Get-Content (Join-Path $root 'compiler-compatibility.version') -Raw).Trim()
 $outputDir = (Join-Path $root 'artifacts/tooling/development-pinned') + [System.IO.Path]::DirectorySeparatorChar
-& dotnet restore $project --nologo
+# An explicit candidate TFM applies to the entire referenced project graph.
+# Ordinary development builds keep the compiler checkout's default.
+$frameworkArgs = @()
+if ($TargetFramework) {
+    $frameworkArgs += "-p:TargetFramework=$TargetFramework"
+}
+& dotnet restore $project --nologo @frameworkArgs
 if ($LASTEXITCODE -ne 0) { throw 'Tooling restore failed' }
-& dotnet build $project -c Release --no-restore --nologo "-p:ToolingArtifactDir=$outputDir" "-p:ToolingCommit=$ExpectedCommit"
+& dotnet build $project -c Release --no-restore --nologo "-p:ToolingArtifactDir=$outputDir" "-p:ToolingCommit=$ExpectedCommit" @frameworkArgs
 if ($LASTEXITCODE -ne 0) { throw 'Tooling build failed' }
 $manifestPath = Join-Path $outputDir 'tooling.manifest.json'
 $dll = Join-Path $outputDir 'Cvolo.Compiler.Tooling.dll'
@@ -34,6 +41,9 @@ $m = Get-Content $manifestPath -Raw | ConvertFrom-Json
 if ($m.Commit -ne $ExpectedCommit -or $m.ToolingVersion -ne $version -or
     $m.CompilerCompatibilityLine -ne $compatibility -or $null -ne $m.RuntimeIdentifier) {
     throw 'Development Tooling manifest provenance/version mismatch'
+}
+if ($TargetFramework -and $m.TargetFramework -ne $TargetFramework) {
+    throw "Development Tooling target framework mismatch: expected $TargetFramework, got $($m.TargetFramework)"
 }
 $entries = @(Get-Content $sums | Where-Object { $_ -ne '' })
 foreach ($entry in $entries) {
