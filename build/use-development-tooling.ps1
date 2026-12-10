@@ -5,8 +5,7 @@ param(
     [Parameter(Mandatory = $true)][string]$CompilerSource,
     [Parameter(Mandatory = $true)][string]$ExpectedCommit,
     [string]$ExpectedTargetFramework,
-    [string]$ExpectedToolingVersion,
-    [switch]$EnablePartialPackageAnalysis
+    [string]$ExpectedToolingVersion
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -73,7 +72,6 @@ $dirValue = [System.Security.SecurityElement]::Escape($outputDir)
 $versionValue = [System.Security.SecurityElement]::Escape($version)
 $commitValue = [System.Security.SecurityElement]::Escape($ExpectedCommit)
 $compatValue = [System.Security.SecurityElement]::Escape($compatibility)
-$partialValue = $EnablePartialPackageAnalysis.IsPresent.ToString().ToLowerInvariant()
 $props = @"
 <Project>
   <PropertyGroup>
@@ -81,7 +79,6 @@ $props = @"
     <CvoloToolingVersion>$versionValue</CvoloToolingVersion>
     <ToolingCommit>$commitValue</ToolingCommit>
     <CompilerCompatLine>$compatValue</CompilerCompatLine>
-    <CvoloPartialPackageAnalysis>$partialValue</CvoloPartialPackageAnalysis>
   </PropertyGroup>
 </Project>
 "@

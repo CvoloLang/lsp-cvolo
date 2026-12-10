@@ -352,9 +352,8 @@ internal sealed partial class CvoloLanguageBackend(
         session.AddDetachedOverlays(overrides);
         overrides[filePath] = text;
 
-        // The pinned Tooling 0.0.21.2 capture builder does not preserve library paths
-        // or the historical document ID map. Advance retains both and builds an owned snapshot.
-        // Revisit capture integration when Tooling can preserve the complete project state.
+        // Advance retains the configured library paths and historical document IDs.
+        // Do not substitute capture until it preserves the same import-closure state.
         try
         {
             CvoloProject advanced = session.Project.Advance(overrides);
@@ -410,12 +409,8 @@ internal sealed partial class CvoloLanguageBackend(
 
     public bool CanRetryPackageAnalysis(BackendProject project)
     {
-#if CVOLO_PARTIAL_PACKAGE_ANALYSIS
         var session = (CvoloProjectSession)project;
         return !session.IsPackageSource && session.Current.IsPartial;
-#else
-        return false;
-#endif
     }
 
     public bool HasPackageLockChanged(BackendProject project)
@@ -660,13 +655,11 @@ internal sealed partial class CvoloLanguageBackend(
 
                 var severity = MapSeverity(diagnostic.Severity);
                 var message = diagnostic.Message;
-#if CVOLO_PARTIAL_PACKAGE_ANALYSIS
                 if (diagnostic.IsProvisional)
                 {
                     severity = BackendDiagnosticSeverity.Warning;
                     message = $"Provisional (partial semantic analysis): {message}";
                 }
-#endif
                 diagnostics.Add(new BackendDiagnostic(
                     severity,
                     diagnostic.Id,
@@ -680,7 +673,6 @@ internal sealed partial class CvoloLanguageBackend(
 
         LogTiming("GetDiagnostics", stopwatch, $"targets={targets.Count}, texts={texts.Count}, diagnostics={diagnostics.Count}", 100);
         var run = new BackendDiagnosticRun(texts, diagnostics);
-#if CVOLO_PARTIAL_PACKAGE_ANALYSIS
         if (toolingSnapshot.IsPartial)
         {
             DocumentUri? manifestUri = null;
@@ -708,7 +700,6 @@ internal sealed partial class CvoloLanguageBackend(
                     + string.Join(" ", reasons),
             };
         }
-#endif
         return run;
     }
 
@@ -757,17 +748,11 @@ internal sealed partial class CvoloLanguageBackend(
         // standard library, ProjectReference sources and package/.cvlib API units).
         var workspace = CvoloWorkspace.Create();
         string? fingerprint = null;
-#if CVOLO_PARTIAL_PACKAGE_ANALYSIS
         if (!looseWorkspace)
             fingerprint = ReadPackageLockFingerprint(semanticRoot);
-#endif
         var project = looseWorkspace
             ? workspace.OpenProject(semanticRoot, _libraryPaths)
-#if CVOLO_PARTIAL_PACKAGE_ANALYSIS
             : workspace.OpenProjectForAnalysis(semanticRoot);
-#else
-            : workspace.OpenProject(semanticRoot);
-#endif
         _logger.Write(
             CoreLogLevel.Info,
             looseWorkspace
@@ -1181,10 +1166,8 @@ internal sealed partial class CvoloLanguageBackend(
     public BackendCodeFixResult GetCodeFixes(BackendSnapshot snapshot, BackendDocumentHandle document, CoreTextSpan range)
     {
         var toolingSnapshot = ((ToolingBackendSnapshot)snapshot).Snapshot;
-#if CVOLO_PARTIAL_PACKAGE_ANALYSIS
         if (toolingSnapshot.IsPartial)
             return new BackendCodeFixResult([]);
-#endif
         var documentId = ((CvoloDocumentHandle)document).DocumentId;
 
         if (!toolingSnapshot.TryGetDocument(documentId, out DocumentSnapshot? toolingDocument))
@@ -1239,10 +1222,8 @@ internal sealed partial class CvoloLanguageBackend(
     public BackendCodeFixResolution ResolveCodeFix(BackendSnapshot snapshot, BackendCodeFixHandle fix)
     {
         var toolingSnapshot = ((ToolingBackendSnapshot)snapshot).Snapshot;
-#if CVOLO_PARTIAL_PACKAGE_ANALYSIS
         if (toolingSnapshot.IsPartial)
             return new BackendCodeFixFailure("Code fixes require a complete package dependency graph. Resolve the project package errors first.");
-#endif
         if (fix is not CvoloCodeFixHandle handle || !ReferenceEquals(handle.Snapshot, toolingSnapshot))
             return new BackendCodeFixFailure("The code fix is not available for this project state.");
 

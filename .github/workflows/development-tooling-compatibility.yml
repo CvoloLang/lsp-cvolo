@@ -5,13 +5,14 @@ on:
   push:
     branches:
       - fix/release-parity
+      - prep/tooling-0.0.21.3
 
 permissions:
   contents: read
 
 env:
   # Candidate revision including the partial-analysis snapshot API.
-  CVOLO_CANDIDATE_COMMIT: 0602089af6f1f7a58dce5341c70c1ced29da4ac0
+  CVOLO_CANDIDATE_COMMIT: 81bb67a8ed6a23f77c4a089a9c8adaa1a758d3a0
   CVOLO_CANDIDATE_TOOLING_VERSION: '0.0.21.3'
 
 jobs:
@@ -45,7 +46,6 @@ jobs:
           -ExpectedCommit "$env:CVOLO_CANDIDATE_COMMIT"
           -ExpectedTargetFramework "net11.0"
           -ExpectedToolingVersion "$env:CVOLO_CANDIDATE_TOOLING_VERSION"
-          -EnablePartialPackageAnalysis
 
       - name: Restore server (locked)
         run: dotnet restore src/Cvolo.LanguageServer.slnx --locked-mode -p:ContinuousIntegrationBuild=true

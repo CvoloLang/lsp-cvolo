@@ -7,8 +7,6 @@
   <PropertyGroup>
     <CvoloManagedToolingAvailable Condition="'$(CvoloToolingDir)' != '' and Exists('$(CvoloToolingDir)/Cvolo.Compiler.Tooling.dll')">true</CvoloManagedToolingAvailable>
     <CvoloManagedToolingAvailable Condition="'$(CvoloManagedToolingAvailable)' == ''">false</CvoloManagedToolingAvailable>
-    <!-- Temporary bridge until a published Tooling version includes the partial-analysis API. -->
-    <DefineConstants Condition="'$(CvoloPartialPackageAnalysis)' == 'true'">$(DefineConstants);CVOLO_PARTIAL_PACKAGE_ANALYSIS</DefineConstants>
   </PropertyGroup>
 
   <Target Name="EnsureToolingRestored"
